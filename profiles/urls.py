@@ -1,6 +1,12 @@
 from django.urls import path
+
+
 from .views import (
+    AdminCreateUserView,
+    AdminExportPdfView,
     AdminManageUserPhotosView,
+    AdminRenewalPendingView,
+    AdminRenewUserView,
     AdminUserManagementView,
     AdminVerifyUserView,
     CloudinarySignatureView,
@@ -42,4 +48,8 @@ urlpatterns = [
         "admin/manage-users/<int:user_id>/photos/<str:action>/",
         AdminManageUserPhotosView.as_view(),
     ),
+    path("admin/renewal-pending/", AdminRenewalPendingView.as_view()),
+    path("admin/renew-user/<int:user_id>/", AdminRenewUserView.as_view()),
+    path("admin/create-user/", AdminCreateUserView.as_view()),
+    path("admin/export-pdf/", AdminExportPdfView.as_view()),
 ]

@@ -1,4 +1,6 @@
 from django.db import models
+
+
 from django.utils import timezone
 from django.contrib.auth.models import AbstractUser
 from django.conf import settings
@@ -50,6 +52,16 @@ class CustomUser(AbstractUser):
     bio = models.TextField(null=True, blank=True)
     is_verified = models.BooleanField(default=False)
     is_hidden = models.BooleanField(default=False)
+
+    # --- Visibility Expiry Fields ---
+    visibility_expires_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="Profile will be hidden from search once this date passes. Admin can renew."
+    )
+    renewal_pending = models.BooleanField(
+        default=False,
+        help_text="Flagged when visibility has expired and is awaiting admin renewal."
+    )
 
     time_of_birth = models.TimeField(null=True, blank=True)
     place_of_birth = models.CharField(max_length=255, null=True, blank=True)

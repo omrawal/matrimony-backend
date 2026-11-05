@@ -10,6 +10,7 @@ from rest_framework.authtoken.models import Token
 from django.contrib.auth import authenticate, login, logout
 from django.utils import timezone
 from django.db.models import Q
+from django.http import HttpResponse
 
 from .models import ContactViewLog, CustomUser, IDProof, ProfileViewLog, Shortlist, UserPhoto
 from .serializers import (
@@ -261,8 +262,10 @@ class AdminVerifyUserView(APIView):
                     first_photo.is_profile_pic = True
                     first_photo.save()
 
-                # 4. Verify the user and delete the ID proofs (Security Best Practice)
+                # 4. Verify the user, set 1-year visibility, and delete the ID proofs
                 user.is_verified = True
+                if not user.visibility_expires_at:
+                    user.visibility_expires_at = timezone.now() + timedelta(days=365)
                 user.save()
                 user.id_proofs.all().delete()
 
@@ -451,9 +454,12 @@ class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
 
     def get_queryset(self):
-        # Base: Only show verified, active users
+        # Base: Only show verified, active, non-expired users
+        now = timezone.now()
         queryset = CustomUser.objects.filter(
             is_verified=True, is_hidden=False, is_superuser=False
+        ).filter(
+            Q(visibility_expires_at__isnull=True) | Q(visibility_expires_at__gte=now)
         )
         user = self.request.user
 
@@ -509,3 +515,316 @@ class ShortlistedUsersAPIView(generics.ListAPIView):
         # Find all profiles the current user has shortlisted
         shortlisted_ids = Shortlist.objects.filter(user=self.request.user).values_list('shortlisted_user_id', flat=True)
         return CustomUser.objects.filter(id__in=shortlisted_ids)
+
+class AdminRenewalPendingView(generics.ListAPIView):
+    """
+    Lists all users whose visibility has expired (or is expiring within 7 days)
+    and are flagged as renewal_pending, or have expired visibility.
+    Only accessible to admin/staff users.
+    """
+    permission_classes = [permissions.IsAdminUser]
+    serializer_class = UserSerializer
+
+    def get_queryset(self):
+        now = timezone.now()
+        # Show users who are:
+        # 1. Verified but expired (or expiring within 7 days), OR
+        # 2. Flagged as renewal_pending
+        return CustomUser.objects.filter(
+            is_verified=True,
+            is_superuser=False,
+        ).filter(
+            Q(visibility_expires_at__isnull=False, visibility_expires_at__lte=now + timedelta(days=7)) |
+            Q(renewal_pending=True)
+        ).order_by("visibility_expires_at")
+
+
+class AdminRenewUserView(APIView):
+    """
+    Admin endpoint to renew a specific user's visibility.
+    POST with {"days": 365} or just {} for default 1 year.
+    """
+    permission_classes = [permissions.IsAdminUser]
+
+    def post(self, request, user_id):
+        try:
+            user = CustomUser.objects.get(id=user_id, is_superuser=False)
+        except CustomUser.DoesNotExist:
+            return Response(
+                {"error": "User not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        days = request.data.get("days", 365)
+        try:
+            days = int(days)
+            if days <= 0:
+                raise ValueError()
+        except (ValueError, TypeError):
+            return Response(
+                {"error": "Days must be a positive integer."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        new_expiry = user.renew_visibility(days=days)
+        return Response({
+            "message": f"Visibility renewed for {days} days.",
+            "new_expiry": new_expiry.isoformat(),
+            "user_id": user.id,
+            "username": user.username,
+        })
+
+
+
+class AdminCreateUserView(APIView):
+    """
+    Admin endpoint to create a new user profile (male or female).
+    Admin-created profiles are auto-verified and skip the approval workflow,
+    and get a 1-year visibility window (handled in CustomUser.save()).
+    """
+    permission_classes = [permissions.IsAdminUser]
+
+    def post(self, request):
+        data = request.data
+
+        # Basic required fields
+        required = ["first_name", "last_name", "gender", "phone_number"]
+        missing = [f for f in required if not data.get(f)]
+        if missing:
+            return Response(
+                {"error": f"Missing required fields: {', '.join(missing)}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Phone must be unique
+        phone = data.get("phone_number")
+        if CustomUser.objects.filter(phone_number=phone).exists():
+            return Response(
+                {"error": "A profile with this phone number already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Email must be unique if provided
+        email = data.get("email")
+        if email and CustomUser.objects.filter(email__iexact=email).exists():
+            return Response(
+                {"error": "A profile with this email already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        password = data.get("password")
+        if not password:
+            return Response(
+                {"error": "Password is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Build the user with all available fields
+        user = CustomUser(
+            first_name=data.get("first_name"),
+            last_name=data.get("last_name"),
+            email=email or None,
+            phone_number=phone,
+            gender=data.get("gender"),
+            date_of_birth=data.get("date_of_birth") or None,
+            time_of_birth=data.get("time_of_birth") or None,
+            place_of_birth=data.get("place_of_birth") or None,
+            cast=data.get("cast") or None,
+            location=data.get("location") or None,
+            height=data.get("height") or None,
+            weight=data.get("weight") or None,
+            complexion=data.get("complexion") or None,
+            mother_name=data.get("mother_name") or None,
+            father_name=data.get("father_name") or None,
+            mother_contact=data.get("mother_contact") or None,
+            father_contact=data.get("father_contact") or None,
+            education=data.get("education") or None,
+            profession=data.get("profession") or None,
+            address=data.get("address") or None,
+            diet=data.get("diet") or None,
+            drink=data.get("drink") or None,
+            astrology=data.get("astrology") or None,
+            is_verified=True,  # Admin-created => skip approval, 1yr visibility
+        )
+        user.set_password(password)
+        user.save()
+
+        return Response(
+            UserSerializer(user).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+
+class AdminExportPdfView(APIView):
+    """
+    Admin endpoint to download a PDF summary of users.
+    Each user is rendered as a card block containing:
+      profile picture, full name, date of birth, contact number,
+      location, and BSS ID (username).
+
+    Query params (all optional):
+      ids   - comma-separated user ids, e.g. ?ids=1,2,3
+              (defaults to all non-superuser users)
+      cols  - cards per row (default 3)
+    """
+    permission_classes = [permissions.IsAdminUser]
+
+    def _fetch_image(self, url, width, height):
+        """Download and crop/fit a remote image into a BytesIO. Returns None on failure."""
+        if not url:
+            return None
+        try:
+            import urllib.request
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                raw = resp.read()
+            from io import BytesIO as _BIO
+            from PIL import Image
+            img = Image.open(_BIO(raw))
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            # Center-crop to the target aspect ratio, then resize
+            target_ratio = width / height
+            w, h = img.size
+            current_ratio = w / h
+            if current_ratio > target_ratio:
+                new_w = int(h * target_ratio)
+                left = (w - new_w) // 2
+                img = img.crop((left, 0, left + new_w, h))
+            else:
+                new_h = int(w / target_ratio)
+                top = (h - new_h) // 2
+                img = img.crop((0, top, w, top + new_h))
+            img = img.resize((width, height))
+            buf = _BIO()
+            img.save(buf, format="PNG")
+            buf.seek(0)
+            return buf
+        except Exception as exc:  # noqa: BLE001
+            print(f"[PDF] Failed to load image {url}: {exc}")
+            return None
+
+    def _get_profile_pic_url(self, user):
+        photo = user.photos.filter(is_profile_pic=True).first()
+        if photo and photo.image_url:
+            return photo.image_url
+        first = user.photos.first()
+        return first.image_url if first and first.image_url else None
+
+    def get(self, request):
+        from io import BytesIO
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib import colors
+        from reportlab.lib.units import inch
+        from reportlab.lib.utils import ImageReader
+        from reportlab.platypus import (
+            SimpleDocTemplate, Table, TableStyle, Paragraph, Image as RLImage, Spacer,
+        )
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+
+        # Build queryset
+        users = CustomUser.objects.filter(is_superuser=False).order_by("pk")
+        ids_param = request.query_params.get("ids")
+        if ids_param:
+            ids = [i.strip() for i in ids_param.split(",") if i.strip()]
+            users = users.filter(pk__in=ids)
+        users = list(users)
+        if not users:
+            return Response({"error": "No users to export."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            cols = max(1, min(5, int(request.query_params.get("cols", 3))))
+        except (ValueError, TypeError):
+            cols = 3
+
+        page_w, page_h = A4
+        margin = 0.5 * inch
+        gap = 12
+        card_w = (page_w - 2 * margin - (cols - 1) * gap) / cols
+        img_w, img_h = int(card_w), int(card_w * 1.25)
+
+        buf = BytesIO()
+        doc = SimpleDocTemplate(
+            buf, pagesize=A4, title="Matrimony User Summary",
+            leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=margin,
+        )
+
+        styles = getSampleStyleSheet()
+        name_style = ParagraphStyle("card_name", parent=styles["Normal"],
+                                    fontSize=11, leading=13, alignment=1,
+                                    fontName="Helvetica-Bold")
+        cap_style = ParagraphStyle("card_cap", parent=styles["Normal"],
+                                   fontSize=8, leading=10, alignment=1)
+        bss_style = ParagraphStyle("card_bss", parent=cap_style, textColor=colors.HexColor("#c0392b"))
+
+        elements = []
+        elements.append(Paragraph("Matrimony User Summary", styles["Title"]))
+        elements.append(Paragraph(
+            f"Generated: {timezone.now().strftime('%Y-%m-%d %H:%M')}  |  Total: {len(users)}",
+            styles["Normal"],
+        ))
+        elements.append(Spacer(1, 12))
+
+        def build_card(user):
+            pic_url = self._get_profile_pic_url(user)
+            img_buf = self._fetch_image(pic_url, img_w, img_h) if pic_url else None
+            if img_buf:
+                img_element = RLImage(img_buf, width=img_w, height=img_h)
+            else:
+                img_element = Table([[Paragraph("No Photo", cap_style)]], colWidths=[img_w], rowHeights=[img_h])
+                img_element.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f0e9e3")),
+                    ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ]))
+
+            dob = user.date_of_birth.strftime("%d %b %Y") if user.date_of_birth else "-"
+            contact = user.phone_number or "-"
+            location = user.location or "-"
+            rows = [
+                [Paragraph(f"{user.first_name} {user.last_name}".strip(), name_style)],
+                [Paragraph(f"DOB: {dob}", cap_style)],
+                [Paragraph(f"Contact: {contact}", cap_style)],
+                [Paragraph(f"Location: {location}", cap_style)],
+                [Paragraph(f"BSS ID: {user.username}", bss_style)],
+            ]
+            info = Table(rows, colWidths=[card_w - 8])
+            info.setStyle(TableStyle([
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]))
+            card = Table([[img_element], [info]], colWidths=[card_w])
+            card.setStyle(TableStyle([
+                ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#d1c7bd")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.whitesmoke),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]))
+            return card
+
+        for i in range(0, len(users), cols):
+            chunk = users[i:i + cols]
+            row = [build_card(u) for u in chunk]
+            while len(row) < cols:
+                row.append("")
+            row_table = Table([row], colWidths=[card_w] * cols, hAlign="LEFT")
+            row_table.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), gap // 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), gap // 2),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), gap),
+            ]))
+            elements.append(row_table)
+
+        doc.build(elements)
+        buf.seek(0)
+
+        response = HttpResponse(buf.read(), content_type="application/pdf")
+        ts = timezone.now().strftime("%Y%m%d_%H%M")
+        response["Content-Disposition"] = f"attachment; filename=matrimony_users_summary_{ts}.pdf"
+        return response
