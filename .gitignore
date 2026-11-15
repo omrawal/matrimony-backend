@@ -432,3 +432,6 @@ db.sqlite3
 codebase_documentation.txt
 generate_codebase_doc.py
 profiles/migrations/
+.continue/agents/new-config.yaml
+.gitignore
+datadump.json
