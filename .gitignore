@@ -432,3 +432,6 @@ db.sqlite3
 codebase_documentation.txt
 generate_codebase_doc.py
 .venv/
+.continue/agents/new-config.yaml
+.gitignore
+datadump.json
