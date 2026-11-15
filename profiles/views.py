@@ -658,15 +658,19 @@ class AdminCreateUserView(APIView):
 
 class AdminExportPdfView(APIView):
     """
-    Admin endpoint to download a PDF summary of users.
-    Each user is rendered as a card block containing:
-      profile picture, full name, date of birth, contact number,
-      location, and BSS ID (username).
+    Admin endpoint to download a landscape PDF summary of users.
+
+    Layout:
+      1. Photo grid pages — all males first, then all females — in color,
+         4 rows × 9 cols = 36 photos per page, each with serial number,
+         name + BSS ID + location below.
+      2. Detailed data table pages — black-and-white friendly — with
+         8 columns: Sr No, Name+Location, Mobile, Birth Details (DOB/TOB/POB),
+         Profession+Income, Height/Weight/Mangal/Shani, Education, Caste+Subcast.
 
     Query params (all optional):
       ids   - comma-separated user ids, e.g. ?ids=1,2,3
               (defaults to all non-superuser users)
-      cols  - cards per row (default 3)
     """
     permission_classes = [permissions.IsAdminUser]
 
@@ -714,12 +718,13 @@ class AdminExportPdfView(APIView):
 
     def get(self, request):
         from io import BytesIO
-        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.pagesizes import A4, landscape
         from reportlab.lib import colors
         from reportlab.lib.units import inch
         from reportlab.lib.utils import ImageReader
         from reportlab.platypus import (
-            SimpleDocTemplate, Table, TableStyle, Paragraph, Image as RLImage, Spacer,
+            SimpleDocTemplate, Table, TableStyle, Paragraph, Image as RLImage,
+            Spacer, PageBreak,
         )
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
@@ -733,93 +738,239 @@ class AdminExportPdfView(APIView):
         if not users:
             return Response({"error": "No users to export."}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            cols = max(1, min(5, int(request.query_params.get("cols", 3))))
-        except (ValueError, TypeError):
-            cols = 3
+        # Fixed layout: 9 columns, 4 rows = 36 per page
+        cols = 9
+        rows_per_page = 4
 
-        page_w, page_h = A4
-        margin = 0.5 * inch
-        gap = 12
-        card_w = (page_w - 2 * margin - (cols - 1) * gap) / cols
-        img_w, img_h = int(card_w), int(card_w * 1.25)
+        page_w, page_h = landscape(A4)
+        margin = 0.3 * inch
+        gap = 6
 
         buf = BytesIO()
         doc = SimpleDocTemplate(
-            buf, pagesize=A4, title="Matrimony User Summary",
+            buf, pagesize=landscape(A4), title="Matrimony User Summary",
             leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=margin,
         )
 
         styles = getSampleStyleSheet()
-        name_style = ParagraphStyle("card_name", parent=styles["Normal"],
-                                    fontSize=11, leading=13, alignment=1,
-                                    fontName="Helvetica-Bold")
-        cap_style = ParagraphStyle("card_cap", parent=styles["Normal"],
-                                   fontSize=8, leading=10, alignment=1)
-        bss_style = ParagraphStyle("card_bss", parent=cap_style, textColor=colors.HexColor("#c0392b"))
+        section_style = ParagraphStyle(
+            "pdf_section", parent=styles["Heading2"], fontSize=12, leading=14,
+            spaceBefore=6, spaceAfter=4, textColor=colors.black,
+        )
+        photo_name_style = ParagraphStyle(
+            "photo_name", parent=styles["Normal"], fontSize=6, leading=7.5,
+            alignment=1, fontName="Helvetica-Bold",
+        )
+        photo_loc_style = ParagraphStyle(
+            "photo_loc", parent=styles["Normal"], fontSize=5, leading=6.5,
+            alignment=1, textColor=colors.HexColor("#555555"),
+        )
+        table_header_style = ParagraphStyle(
+            "table_header", parent=styles["Normal"], fontSize=6.5, leading=8,
+            alignment=1, fontName="Helvetica-Bold", textColor=colors.white,
+        )
+        table_cell_style = ParagraphStyle(
+            "table_cell", parent=styles["Normal"], fontSize=5.5, leading=7,
+            alignment=1,
+        )
+        table_cell_left_style = ParagraphStyle(
+            "table_cell_left", parent=table_cell_style, alignment=0,
+        )
 
         elements = []
-        elements.append(Paragraph("Matrimony User Summary", styles["Title"]))
-        elements.append(Paragraph(
-            f"Generated: {timezone.now().strftime('%Y-%m-%d %H:%M')}  |  Total: {len(users)}",
-            styles["Normal"],
-        ))
-        elements.append(Spacer(1, 12))
 
-        def build_card(user):
-            pic_url = self._get_profile_pic_url(user)
-            img_buf = self._fetch_image(pic_url, img_w, img_h) if pic_url else None
-            if img_buf:
-                img_element = RLImage(img_buf, width=img_w, height=img_h)
-            else:
-                img_element = Table([[Paragraph("No Photo", cap_style)]], colWidths=[img_w], rowHeights=[img_h])
-                img_element.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f0e9e3")),
-                    ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        # ------------------------------------------------------------------
+        # Section 1: Photo grid — males first, then females — in color
+        # 9 cols × 4 rows = 36 per page
+        # ------------------------------------------------------------------
+        males = [u for u in users if (u.gender or "").lower() == "male"]
+        females = [u for u in users if (u.gender or "").lower() == "female"]
+        others = [u for u in users if (u.gender or "").lower() not in ("male", "female")]
+
+        # Global serial counter for photo grid (continues across genders)
+        photo_serial = 0
+
+        def build_photo_grid(user_list, section_title):
+            """Build a grid of headshots with serial number, name + BSS ID + location."""
+            nonlocal photo_serial
+            grid_elements = []
+            grid_elements.append(Paragraph(section_title, section_style))
+            grid_elements.append(Spacer(1, 4))
+
+            photo_w = (page_w - 2 * margin - (cols - 1) * gap) / cols
+            photo_h = photo_w * 1.3  # portrait aspect for headshots
+
+            def build_photo_cell(user):
+                nonlocal photo_serial
+                photo_serial += 1
+                pic_url = self._get_profile_pic_url(user)
+                img_buf = self._fetch_image(pic_url, int(photo_w), int(photo_h)) if pic_url else None
+                if img_buf:
+                    img_element = RLImage(img_buf, width=photo_w, height=photo_h)
+                else:
+                    img_element = Table(
+                        [[Paragraph("No Photo", photo_loc_style)]],
+                        colWidths=[photo_w], rowHeights=[photo_h],
+                    )
+                    img_element.setStyle(TableStyle([
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#e8e8e8")),
+                        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ]))
+
+                name = f"{user.first_name} {user.last_name}".strip() or user.username
+                name_with_bss = f"{name} ({user.username})"
+                location = user.location or "-"
+                rows = [
+                    [img_element],
+                    [Paragraph(f"{photo_serial}. {name_with_bss}", photo_name_style)],
+                    [Paragraph(location, photo_loc_style)],
+                ]
+                cell = Table(rows, colWidths=[photo_w])
+                cell.setStyle(TableStyle([
+                    ("TOPPADDING", (0, 0), (-1, -1), 1),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 1),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+                    ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")),
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ]))
+                return cell
 
-            dob = user.date_of_birth.strftime("%d %b %Y") if user.date_of_birth else "-"
-            contact = user.phone_number or "-"
-            location = user.location or "-"
-            rows = [
-                [Paragraph(f"{user.first_name} {user.last_name}".strip(), name_style)],
-                [Paragraph(f"DOB: {dob}", cap_style)],
-                [Paragraph(f"Contact: {contact}", cap_style)],
-                [Paragraph(f"Location: {location}", cap_style)],
-                [Paragraph(f"BSS ID: {user.username}", bss_style)],
+            # Process in chunks of cols * rows_per_page = 36 per page
+            per_page = cols * rows_per_page
+            for page_start in range(0, len(user_list), per_page):
+                page_users = user_list[page_start:page_start + per_page]
+                
+                for row_start in range(0, len(page_users), cols):
+                    chunk = page_users[row_start:row_start + cols]
+                    row = [build_photo_cell(u) for u in chunk]
+                    while len(row) < cols:
+                        row.append("")
+                    row_table = Table([row], colWidths=[photo_w] * cols, hAlign="LEFT")
+                    row_table.setStyle(TableStyle([
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("TOPPADDING", (0, 0), (-1, -1), gap // 2),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), gap // 2),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), gap),
+                    ]))
+                    grid_elements.append(row_table)
+                    grid_elements.append(Spacer(1, gap))
+                
+                # Page break after each page (36 photos) except the last
+                if page_start + per_page < len(user_list):
+                    grid_elements.append(PageBreak())
+                    grid_elements.append(Paragraph(section_title, section_style))
+                    grid_elements.append(Spacer(1, 4))
+
+            return grid_elements
+
+        if males:
+            elements.extend(build_photo_grid(males, "MALE CANDIDATES"))
+            elements.append(PageBreak())
+        if females:
+            elements.extend(build_photo_grid(females, "FEMALE CANDIDATES"))
+            elements.append(PageBreak())
+
+        # ------------------------------------------------------------------
+        # Section 2: Detailed data table — black-and-white friendly
+        # 8 columns as specified
+        # ------------------------------------------------------------------
+        elements.append(Paragraph("DETAILED CANDIDATE INFORMATION", section_style))
+        elements.append(Spacer(1, 4))
+
+        def fmt_date(d):
+            return d.strftime("%d-%m-%Y") if d else "-"
+
+        def fmt_time(t):
+            return t.strftime("%H:%M") if t else "-"
+
+        table_data = [
+            [
+                Paragraph("Sr No", table_header_style),
+                Paragraph("Name\nLocation", table_header_style),
+                Paragraph("Mobile", table_header_style),
+                Paragraph("DOB\nTOB\nPOB", table_header_style),
+                Paragraph("Profession\nIncome", table_header_style),
+                Paragraph("Height\nWeight\nMangal\nShani", table_header_style),
+                Paragraph("Education", table_header_style),
+                Paragraph("Caste\nSubcast", table_header_style),
             ]
-            info = Table(rows, colWidths=[card_w - 8])
-            info.setStyle(TableStyle([
-                ("TOPPADDING", (0, 0), (-1, -1), 2),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ]))
-            card = Table([[img_element], [info]], colWidths=[card_w])
-            card.setStyle(TableStyle([
-                ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#d1c7bd")),
-                ("BACKGROUND", (0, 0), (-1, -1), colors.whitesmoke),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]))
-            return card
+        ]
 
-        for i in range(0, len(users), cols):
-            chunk = users[i:i + cols]
-            row = [build_card(u) for u in chunk]
-            while len(row) < cols:
-                row.append("")
-            row_table = Table([row], colWidths=[card_w] * cols, hAlign="LEFT")
-            row_table.setStyle(TableStyle([
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("TOPPADDING", (0, 0), (-1, -1), gap // 2),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), gap // 2),
-                ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                ("RIGHTPADDING", (0, 0), (-1, -1), gap),
-            ]))
-            elements.append(row_table)
+        # Calculate column widths to fit landscape A4
+        # Page width: 841.89 - 2*margin(0.3*72=21.6) = ~798.7 pts
+        # 8 columns with small gaps
+        col_widths = [
+            0.45 * inch,   # Sr No
+            1.1 * inch,    # Name + Location
+            0.85 * inch,   # Mobile
+            1.0 * inch,    # DOB/TOB/POB
+            1.0 * inch,    # Profession + Income
+            0.9 * inch,    # Height/Weight/Mangal/Shani
+            0.85 * inch,   # Education
+            0.95 * inch,   # Caste/Subcast
+        ]
+
+        for idx, user in enumerate(users, start=1):
+            name = f"{user.first_name} {user.last_name}".strip() or user.username
+            name_with_bss = f"{name} ({user.username})"
+            location = user.location or "-"
+            name_loc = f"{name_with_bss}<br/>{location}"
+            
+            contact = user.phone_number or "-"
+            
+            dob = fmt_date(user.date_of_birth)
+            tob = fmt_time(user.time_of_birth)
+            pob = user.place_of_birth or user.location or "-"
+            birth_details = f"DOB: {dob}<br/>TOB: {tob}<br/>POB: {pob}"
+            
+            profession = user.profession or "-"
+            # Income field doesn't exist in model, use placeholder
+            income = "Not specified"
+            prof_income = f"{profession}<br/>Income: {income}"
+            
+            height = user.height or "-"
+            weight = f"{user.weight} kg" if user.weight else "-"
+            # Mangal/Shani from astrology field
+            astrology = user.astrology or "-"
+            mangal = "Yes" if "manglik" in astrology.lower() else "No"
+            shani = "Yes" if "shani" in astrology.lower() else "No"
+            hwms = f"Ht: {height}<br/>Wt: {weight}<br/>Mangal: {mangal}<br/>Shani: {shani}"
+            
+            education = user.education or "-"
+            
+            cast = user.cast or "-"
+            # Subcast not in model, use placeholder
+            subcast = "Not specified"
+            caste_subcast = f"{cast}<br/>Subcast: {subcast}"
+
+            table_data.append([
+                Paragraph(str(idx), table_cell_style),
+                Paragraph(name_loc, table_cell_left_style),
+                Paragraph(contact, table_cell_style),
+                Paragraph(birth_details, table_cell_style),
+                Paragraph(prof_income, table_cell_left_style),
+                Paragraph(hwms, table_cell_style),
+                Paragraph(education, table_cell_style),
+                Paragraph(caste_subcast, table_cell_left_style),
+            ])
+
+        detail_table = Table(table_data, colWidths=col_widths, repeatRows=1)
+        detail_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.black),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.black),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ("LEFTPADDING", (0, 0), (-1, -1), 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f2f2")]),
+        ]))
+        elements.append(detail_table)
 
         doc.build(elements)
         buf.seek(0)
