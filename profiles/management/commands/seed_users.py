@@ -1,10 +1,12 @@
+import os
 import random
 from datetime import date, timedelta
 
+import cloudinary.uploader
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
-from profiles.models import CustomUser
+from profiles.models import CustomUser, UserPhoto
 
 # ---------------------------------------------------------------------------
 # Realistic dummy data pools
@@ -90,7 +92,46 @@ BIO_TEMPLATES_FEMALE = [
 ]
 
 MOBILE_PREFIXES = ['7', '8', '9', '6']
-DEV_PASSWORD = 'password123'
+DEV_PASSWORD = 'Changeme00'
+
+# Cloudinary configuration - uses env vars from settings
+# Dummy image URLs for different genders (using placeholder images that we'll upload to Cloudinary)
+DUMMY_MALE_IMAGES = [
+    'https://via.placeholder.com/400x500/3B82F6/FFFFFF?text=Male+Profile+1',
+    'https://via.placeholder.com/400x500/1E40AF/FFFFFF?text=Male+Profile+2',
+    'https://via.placeholder.com/400x500/2563EB/FFFFFF?text=Male+Profile+3',
+    'https://via.placeholder.com/400x500/1D4ED8/FFFFFF?text=Male+Profile+4',
+    'https://via.placeholder.com/400x500/3B82F6/FFFFFF?text=Male+Profile+5',
+]
+
+DUMMY_FEMALE_IMAGES = [
+    'https://via.placeholder.com/400x500/EC4899/FFFFFF?text=Female+Profile+1',
+    'https://via.placeholder.com/400x500/DB2777/FFFFFF?text=Female+Profile+2',
+    'https://via.placeholder.com/400x500/F472B6/FFFFFF?text=Female+Profile+3',
+    'https://via.placeholder.com/400x500/F9A8D4/FFFFFF?text=Female+Profile+4',
+    'https://via.placeholder.com/400x500/EC4899/FFFFFF?text=Female+Profile+5',
+]
+
+
+def upload_image_to_cloudinary(image_url, folder, public_id_prefix):
+    """Upload an image to Cloudinary and return the secure URL and public_id"""
+    try:
+        result = cloudinary.uploader.upload(
+            image_url,
+            folder=folder,
+            public_id=f"{public_id_prefix}_{random.randint(10000, 99999)}",
+            resource_type="image",
+            transformation=[
+                {'width': 400, 'height': 500, 'crop': 'fill', 'gravity': 'face'},
+                {'quality': 'auto:good'},
+                {'fetch_format': 'auto'}
+            ]
+        )
+        return result['secure_url'], result['public_id']
+    except Exception as e:
+        print(f"Warning: Failed to upload image to Cloudinary: {e}")
+        # Fallback to original URL if Cloudinary fails
+        return image_url, f"fallback_{public_id_prefix}_{random.randint(10000, 99999)}"
 
 
 def random_dob(min_age: int, max_age: int) -> date:
@@ -171,8 +212,9 @@ class Command(BaseCommand):
 
         if reset and not dry_run:
             deleted, _ = CustomUser.objects.filter(is_superuser=False).delete()
+            UserPhoto.objects.all().delete()
             self.stdout.write(self.style.WARNING(
-                'Deleted %d existing non-superuser profile(s).' % deleted
+                'Deleted %d existing non-superuser profile(s) and photos.' % deleted
             ))
         elif reset and dry_run:
             count = CustomUser.objects.filter(is_superuser=False).count()
@@ -197,11 +239,14 @@ class Command(BaseCommand):
 
         created = []
 
+        self.stdout.write(self.style.NOTICE('Uploading profile images to Cloudinary...'))
+
         for gender, count in (('male', male_count), ('female', female_count)):
             first_names = MALE_FIRST_NAMES if gender == 'male' else FEMALE_FIRST_NAMES
             professions = PROFESSIONS_MALE if gender == 'male' else PROFESSIONS_FEMALE
+            dummy_images = DUMMY_MALE_IMAGES if gender == 'male' else DUMMY_FEMALE_IMAGES
 
-            for _ in range(count):
+            for i in range(count):
                 first = random.choice(first_names)
                 last = random.choice(LAST_NAMES)
                 city = random.choice(CITIES)
@@ -248,7 +293,25 @@ class Command(BaseCommand):
                 user.set_password(DEV_PASSWORD)
                 user.save()
 
+                # Upload 1-3 photos to Cloudinary for each user
+                num_photos = random.randint(1, 3)
+                selected_images = random.sample(dummy_images, min(num_photos, len(dummy_images)))
+
+                for idx, img_url in enumerate(selected_images):
+                    cloudinary_url, public_id = upload_image_to_cloudinary(
+                        img_url,
+                        folder='matrimony_profiles/seed',
+                        public_id_prefix=f'{gender}_{user.username}'
+                    )
+                    UserPhoto.objects.create(
+                        user=user,
+                        image_url=cloudinary_url,
+                        public_id=public_id,
+                        is_profile_pic=(idx == 0)  # First photo is profile pic
+                    )
+
                 created.append(user)
+                self.stdout.write(f'  Created {gender} user: {user.username} ({user.first_name} {user.last_name}) with {num_photos} photo(s)')
 
         self.stdout.write('')
         self.stdout.write(self.style.SUCCESS('=' * 90))
@@ -277,5 +340,8 @@ class Command(BaseCommand):
         ))
         self.stdout.write(self.style.SUCCESS(
             '  Note: pref_age_min / pref_age_max were auto-calculated from DOB.'
+        ))
+        self.stdout.write(self.style.SUCCESS(
+            '  Profile images uploaded to Cloudinary (folder: matrimony_profiles/seed)'
         ))
         self.stdout.write('')
