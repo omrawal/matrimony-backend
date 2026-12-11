@@ -1,6 +1,26 @@
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
-from .models import CustomUser, ProfileViewLog
+from .models import CustomUser, ProfileViewLog, UserPhoto, Report, SystemSetting
+from datetime import datetime
+
+
+class IndianDateField(serializers.DateField):
+    """
+    Custom DateField that accepts DD/MM/YYYY format (Indian format)
+    """
+    def to_internal_value(self, value):
+        if isinstance(value, str):
+            # Try DD/MM/YYYY format first
+            try:
+                return datetime.strptime(value, '%d/%m/%Y').date()
+            except ValueError:
+                pass
+            # Fallback to ISO format (YYYY-MM-DD)
+            try:
+                return datetime.strptime(value, '%Y-%m-%d').date()
+            except ValueError:
+                pass
+        return super().to_internal_value(value)
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -10,6 +30,7 @@ class UserSerializer(serializers.ModelSerializer):
     phone_number = serializers.CharField(
         required=True,
         max_length=10,
+        min_length=10,
         validators=[
             UniqueValidator(
                 queryset=CustomUser.objects.all(),
@@ -17,9 +38,17 @@ class UserSerializer(serializers.ModelSerializer):
             )
         ],
     )
+    
+    def validate_phone_number(self, value):
+        """Validate phone number is exactly 10 digits"""
+        if not value.isdigit():
+            raise serializers.ValidationError("Phone number must contain only digits.")
+        if len(value) != 10:
+            raise serializers.ValidationError("Phone number must be exactly 10 digits.")
+        return value
     gender = serializers.ChoiceField(choices=CustomUser.GENDER_CHOICES, required=True)
     age = serializers.ReadOnlyField()
-    date_of_birth = serializers.DateField(required=True, write_only=True)
+    date_of_birth = IndianDateField(required=True, write_only=True)
 
     # Custom read-only field computed at runtime
     full_name = serializers.SerializerMethodField()
@@ -167,3 +196,61 @@ class UserContactDetailsSerializer(serializers.ModelSerializer):
             "mother_contact",
             "father_contact",
         ]
+
+
+class UserPhotoSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UserPhoto
+        fields = [
+            "id",
+            "user",
+            "image_url",
+            "public_id",
+            "is_profile_pic",
+            "moderation_status",
+            "uploaded_at",
+        ]
+        read_only_fields = ["id", "user", "uploaded_at"]
+
+
+class ReportSerializer(serializers.ModelSerializer):
+    reporter_name = serializers.SerializerMethodField()
+    reported_user_name = serializers.SerializerMethodField()
+    
+    class Meta:
+        model = Report
+        fields = [
+            "id",
+            "reporter",
+            "reporter_name",
+            "reported_user",
+            "reported_user_name",
+            "report_type",
+            "description",
+            "status",
+            "admin_notes",
+            "created_at",
+            "reviewed_at",
+            "reviewed_by",
+        ]
+        read_only_fields = ["id", "reporter", "created_at", "reviewed_at", "reviewed_by"]
+    
+    def get_reporter_name(self, obj):
+        return obj.reporter.get_full_name() or obj.reporter.username
+    
+    def get_reported_user_name(self, obj):
+        return obj.reported_user.get_full_name() or obj.reported_user.username
+
+
+class SystemSettingSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SystemSetting
+        fields = [
+            "id",
+            "key",
+            "value",
+            "description",
+            "updated_at",
+            "updated_by",
+        ]
+        read_only_fields = ["id", "updated_at", "updated_by"]

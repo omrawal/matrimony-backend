@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime
 import os
 import time
 from rest_framework.views import APIView
@@ -10,23 +10,26 @@ from rest_framework.authtoken.models import Token
 from django.contrib.auth import authenticate, login, logout
 from django.utils import timezone
 from django.db.models import Q
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 
-from .models import ContactViewLog, CustomUser, IDProof, ProfileViewLog, Shortlist, UserPhoto
+from .models import (
+    ContactViewLog, CustomUser, IDProof, ProfileViewLog, Shortlist, UserPhoto,
+    AdminGroup, AdminUser, AdminAuditLog
+)
 from .serializers import (
     ProfileViewLogSerializer,
     UserContactDetailsSerializer,
     UserSerializer,
 )
-
+from .permissions import IsAdminUser as IsAdminUserPerm, HasAdminPermission, has_admin_permission, IsSuperUser
+from .audit import log_admin_action
 
 class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
 
     def get_queryset(self):
         queryset = CustomUser.objects.exclude(
-            is_verified=True, is_hidden=False, is_superuser=True
-        )
+            is_verified=True, is_hidden=False, is_superuser=True)
         user = self.request.user
 
         # If the viewing user is logged in and has configured a gender,
@@ -91,7 +94,8 @@ class CurrentUserView(generics.RetrieveUpdateAPIView):
 
 class UserLoginView(generics.GenericAPIView):
     def post(self, request, *args, **kwargs):
-        username = request.data.get("username")
+        # Accept both username and email for login
+        username = request.data.get("username") or request.data.get("email")
         password = request.data.get("password")
 
         user = authenticate(username=username, password=password)
@@ -99,6 +103,9 @@ class UserLoginView(generics.GenericAPIView):
         if user is not None:
             login(request, user)
             token, created = Token.objects.get_or_create(user=user)
+            log_admin_action(request, 'login', 'auth', user.pk,
+                             resource_repr=f'{user.username} ({user.email})',
+                             metadata={'actor_type': 'participant'})
 
             return Response(
                 {
@@ -119,6 +126,9 @@ class UserLogoutView(generics.GenericAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
+        log_admin_action(request, 'logout', 'auth', request.user.pk,
+                         resource_repr=f'{request.user.username} ({request.user.email})',
+                         metadata={'actor_type': 'participant'})
         request.user.auth_token.delete()
         logout(request)
 
@@ -151,6 +161,31 @@ class CloudinarySignatureView(APIView):
         )
 
 
+class CloudinaryUploadView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        # Get the file from the request
+        file = request.FILES.get('file')
+        if not file:
+            return Response({'error': 'No file provided'}, status=400)
+
+        # Upload directly to Cloudinary from server
+        try:
+            import cloudinary.uploader
+            result = cloudinary.uploader.upload(
+                file,
+                folder="matrimony_profiles",
+                resource_type="image"
+            )
+            return Response({
+                'secure_url': result.get('secure_url'),
+                'public_id': result.get('public_id')
+            })
+        except Exception as e:
+            return Response({'error': str(e)}, status=400)
+
+
 class CompleteOnboardingView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -160,6 +195,18 @@ class CompleteOnboardingView(APIView):
 
         user.education = data.get('education', user.education)
         user.profession = data.get('profession', user.profession)
+        
+        # Parse date_of_birth in DD/MM/YYYY format
+        dob_str = data.get("date_of_birth")
+        if dob_str:
+            try:
+                user.date_of_birth = datetime.strptime(dob_str, '%d/%m/%Y').date()
+            except ValueError:
+                try:
+                    user.date_of_birth = datetime.strptime(dob_str, '%Y-%m-%d').date()
+                except ValueError:
+                    pass  # Keep existing value if parsing fails
+        
         user.time_of_birth = data.get("time_of_birth", user.time_of_birth)
         user.place_of_birth = data.get("place_of_birth", user.place_of_birth)
         user.astrology = data.get("astrology", user.astrology)
@@ -226,7 +273,7 @@ class AdminPendingUserSerializer(serializers.ModelSerializer):
 
 # View 1: List all pending users
 class PendingVerificationListView(generics.ListAPIView):
-    permission_classes = [IsAdminUser]  # ONLY superusers/staff can access
+    permission_classes = [IsAdminUserPerm]  # ONLY admin users with profile can access
     serializer_class = AdminPendingUserSerializer
 
     def get_queryset(self):
@@ -238,7 +285,7 @@ class PendingVerificationListView(generics.ListAPIView):
 
 # View 2: Approve or Reject a user
 class AdminVerifyUserView(APIView):
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
 
     def post(self, request, user_id):
         try:
@@ -268,7 +315,10 @@ class AdminVerifyUserView(APIView):
                     user.visibility_expires_at = timezone.now() + timedelta(days=365)
                 user.save()
                 user.id_proofs.all().delete()
-
+                log_admin_action(request, 'update', 'verification', user.pk,
+                                 resource_repr=f'{user.username} ({user.email})',
+                                 changes={'verification': 'approved'},
+                                 metadata={'participant': user.email})
                 return Response(
                     {"message": "User approved and photos filtered successfully."}
                 )
@@ -276,6 +326,10 @@ class AdminVerifyUserView(APIView):
             elif action == "reject":
                 # Delete ID proofs to reset them to unverified status
                 user.id_proofs.all().delete()
+                log_admin_action(request, 'update', 'verification', user.pk,
+                                 resource_repr=f'{user.username} ({user.email})',
+                                 changes={'verification': 'rejected'},
+                                 metadata={'participant': user.email})
                 return Response({"message": "User rejected. They must re-upload."})
 
         except CustomUser.DoesNotExist:
@@ -332,7 +386,7 @@ class ManagePhotosView(APIView):
 
 
 class AdminUserManagementView(APIView):
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
 
     def get(self, request):
         # Fetch all verified users (both hidden and visible)
@@ -358,7 +412,7 @@ class AdminUserManagementView(APIView):
 
 
 class AdminManageUserPhotosView(APIView):
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
 
     def post(self, request, user_id, action):
         try:
@@ -520,9 +574,9 @@ class AdminRenewalPendingView(generics.ListAPIView):
     """
     Lists all users whose visibility has expired (or is expiring within 7 days)
     and are flagged as renewal_pending, or have expired visibility.
-    Only accessible to admin/staff users.
+    Only accessible to admin users with profile.
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
     serializer_class = UserSerializer
 
     def get_queryset(self):
@@ -544,7 +598,7 @@ class AdminRenewUserView(APIView):
     Admin endpoint to renew a specific user's visibility.
     POST with {"days": 365} or just {} for default 1 year.
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
 
     def post(self, request, user_id):
         try:
@@ -567,6 +621,10 @@ class AdminRenewUserView(APIView):
             )
 
         new_expiry = user.renew_visibility(days=days)
+        log_admin_action(request, 'update', 'renewal', user.pk,
+                         resource_repr=f'{user.username} ({user.email})',
+                         changes={'renewed_days': days, 'new_expiry': new_expiry.isoformat()},
+                         metadata={'participant': user.email})
         return Response({
             "message": f"Visibility renewed for {days} days.",
             "new_expiry": new_expiry.isoformat(),
@@ -582,7 +640,7 @@ class AdminCreateUserView(APIView):
     Admin-created profiles are auto-verified and skip the approval workflow,
     and get a 1-year visibility window (handled in CustomUser.save()).
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
 
     def post(self, request):
         data = request.data
@@ -672,7 +730,7 @@ class AdminExportPdfView(APIView):
       ids   - comma-separated user ids, e.g. ?ids=1,2,3
               (defaults to all non-superuser users)
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsAdminUserPerm]
 
     def _fetch_image(self, url, width, height):
         """Download and crop/fit a remote image into a BytesIO. Returns None on failure."""
@@ -979,3 +1037,520 @@ class AdminExportPdfView(APIView):
         ts = timezone.now().strftime("%Y%m%d_%H%M")
         response["Content-Disposition"] = f"attachment; filename=matrimony_users_summary_{ts}.pdf"
         return response
+
+
+# =============================================================================
+# RBAC Admin API Views
+# =============================================================================
+
+class AdminGroupSerializer(serializers.ModelSerializer):
+    admin_count = serializers.SerializerMethodField()
+    
+    class Meta:
+        model = AdminGroup
+        fields = ['id', 'name', 'description', 'permissions', 'is_system_group', 'admin_count', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'created_at', 'updated_at', 'admin_count']
+    
+    def get_admin_count(self, obj):
+        return obj.admin_users.count()
+
+
+class AdminGroupListCreateView(generics.ListCreateAPIView):
+    queryset = AdminGroup.objects.all()
+    serializer_class = AdminGroupSerializer
+    permission_classes = [has_admin_permission('admin_groups.view', 'admin_groups.create')]
+
+
+class AdminGroupDetailView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = AdminGroup.objects.all()
+    serializer_class = AdminGroupSerializer
+    permission_classes = [has_admin_permission('admin_groups.view', 'admin_groups.edit', 'admin_groups.delete')]
+    
+    def destroy(self, request, *args, **kwargs):
+        group = self.get_object()
+        if group.is_system_group:
+            return Response(
+                {"error": "Cannot delete system groups."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        return super().destroy(request, *args, **kwargs)
+
+
+class AdminGroupCloneView(APIView):
+    permission_classes = [IsSuperUser]
+    
+    def post(self, request, pk):
+        try:
+            group = AdminGroup.objects.get(pk=pk)
+        except AdminGroup.DoesNotExist:
+            return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        new_name = request.data.get('name', f"{group.name} (Copy)")
+        new_group = AdminGroup.objects.create(
+            name=new_name,
+            description=group.description,
+            permissions=group.permissions,
+            is_system_group=False,
+            created_by=request.user
+        )
+        serializer = AdminGroupSerializer(new_group)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+class AdminPermissionListView(APIView):
+    permission_classes = [IsSuperUser]
+    
+    def get(self, request):
+        permissions_list = [
+            # Users
+            {"category": "users", "permission": "users.view", "description": "View user profiles"},
+            {"category": "users", "permission": "users.view_contact", "description": "View contact details (phone, email)"},
+            {"category": "users", "permission": "users.edit", "description": "Edit user profile fields"},
+            {"category": "users", "permission": "users.delete", "description": "Delete user accounts"},
+            {"category": "users", "permission": "users.verify", "description": "Verify/unverify users"},
+            {"category": "users", "permission": "users.renew", "description": "Renew profile visibility"},
+            {"category": "users", "permission": "users.hide", "description": "Hide/unhide profiles"},
+            {"category": "users", "permission": "users.export", "description": "Export user data"},
+            # Photos
+            {"category": "photos", "permission": "photos.view", "description": "View user photos"},
+            {"category": "photos", "permission": "photos.approve", "description": "Approve/reject photos"},
+            {"category": "photos", "permission": "photos.delete", "description": "Delete photos"},
+            {"category": "photos", "permission": "photos.set_profile", "description": "Set profile picture"},
+            # Verifications
+            {"category": "verifications", "permission": "verifications.view", "description": "View pending verifications"},
+            {"category": "verifications", "permission": "verifications.approve", "description": "Approve ID proofs"},
+            {"category": "verifications", "permission": "verifications.reject", "description": "Reject ID proofs"},
+            {"category": "verifications", "permission": "verifications.bulk", "description": "Bulk approve/reject"},
+            # Renewals
+            {"category": "renewals", "permission": "renewals.view", "description": "View pending renewals"},
+            {"category": "renewals", "permission": "renewals.approve", "description": "Approve renewals"},
+            {"category": "renewals", "permission": "renewals.reject", "description": "Reject renewals"},
+            {"category": "renewals", "permission": "renewals.bulk", "description": "Bulk process renewals"},
+            # Reports
+            {"category": "reports", "permission": "reports.view", "description": "View reported content"},
+            {"category": "reports", "permission": "reports.resolve", "description": "Resolve reports"},
+            {"category": "reports", "permission": "reports.dismiss", "description": "Dismiss reports"},
+            {"category": "reports", "permission": "reports.ban", "description": "Ban reported users"},
+            # Analytics
+            {"category": "analytics", "permission": "analytics.view", "description": "View dashboard analytics"},
+            {"category": "analytics", "permission": "analytics.export", "description": "Export analytics data"},
+            {"category": "analytics", "permission": "analytics.realtime", "description": "Real-time metrics"},
+            # Admin Users
+            {"category": "admin_users", "permission": "admin_users.view", "description": "View admin users"},
+            {"category": "admin_users", "permission": "admin_users.create", "description": "Create admin users"},
+            {"category": "admin_users", "permission": "admin_users.edit", "description": "Edit admin users"},
+            {"category": "admin_users", "permission": "admin_users.delete", "description": "Delete admin users"},
+            {"category": "admin_users", "permission": "admin_users.assign_group", "description": "Assign groups to admins"},
+            {"category": "admin_users", "permission": "admin_users.reset_password", "description": "Reset admin passwords"},
+            # Admin Groups
+            {"category": "admin_groups", "permission": "admin_groups.view", "description": "View groups"},
+            {"category": "admin_groups", "permission": "admin_groups.create", "description": "Create groups"},
+            {"category": "admin_groups", "permission": "admin_groups.edit", "description": "Edit group permissions"},
+            {"category": "admin_groups", "permission": "admin_groups.delete", "description": "Delete groups"},
+            {"category": "admin_groups", "permission": "admin_groups.clone", "description": "Clone groups"},
+            # Settings
+            {"category": "settings", "permission": "settings.view", "description": "View system settings"},
+            {"category": "settings", "permission": "settings.edit", "description": "Edit system settings"},
+            {"category": "settings", "permission": "settings.site_config", "description": "Site configuration"},
+            {"category": "settings", "permission": "settings.email_templates", "description": "Email templates"},
+            # Audit Logs
+            {"category": "audit_logs", "permission": "audit_logs.view", "description": "View audit logs"},
+            {"category": "audit_logs", "permission": "audit_logs.export", "description": "Export audit logs"},
+        ]
+        return Response(permissions_list)
+
+
+class AdminUserSerializer(serializers.ModelSerializer):
+    groups = AdminGroupSerializer(many=True, read_only=True)
+    group_ids = serializers.ListField(
+        child=serializers.IntegerField(), write_only=True, required=False
+    )
+    email = serializers.EmailField(source='user.email', read_only=True)
+    username = serializers.CharField(source='user.username', read_only=True)
+    first_name = serializers.CharField(source='user.first_name', read_only=True)
+    last_name = serializers.CharField(source='user.last_name', read_only=True)
+    is_superuser = serializers.BooleanField(source='user.is_superuser', read_only=True)
+    
+    class Meta:
+        model = AdminUser
+        fields = [
+            'id', 'employee_id', 'department', 'groups', 'group_ids',
+            'is_active', 'last_login_ip', 'failed_login_attempts', 'locked_until',
+            'created_at', 'updated_at', 'email', 'username', 'first_name', 'last_name', 'is_superuser'
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at', 'last_login_ip', 'failed_login_attempts', 'locked_until']
+
+
+class AdminUserListCreateView(generics.ListCreateAPIView):
+    queryset = AdminUser.objects.select_related('user').prefetch_related('groups')
+    serializer_class = AdminUserSerializer
+    permission_classes = [has_admin_permission('admin_users.view', 'admin_users.create')]
+    
+    def get_permissions(self):
+        if self.request.method == 'POST':
+            return [has_admin_permission('admin_users.create')()]
+        return [has_admin_permission('admin_users.view')()]
+
+
+class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = AdminUser.objects.select_related('user').prefetch_related('groups')
+    serializer_class = AdminUserSerializer
+    permission_classes = [has_admin_permission('admin_users.view', 'admin_users.edit', 'admin_users.delete')]
+    
+    def get_permissions(self):
+        if self.request.method in ['PUT', 'PATCH']:
+            return [has_admin_permission('admin_users.edit')()]
+        elif self.request.method == 'DELETE':
+            return [has_admin_permission('admin_users.delete')()]
+        return [has_admin_permission('admin_users.view')()]
+
+
+class AdminUserResetPasswordView(APIView):
+    permission_classes = [has_admin_permission('admin_users.reset_password')]
+    
+    def post(self, request, pk):
+        try:
+            admin_user = AdminUser.objects.get(pk=pk)
+        except AdminUser.DoesNotExist:
+            return Response({"error": "Admin user not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        new_password = request.data.get('password')
+        if not new_password:
+            return Response({"error": "Password is required."}, status=status.HTTP_400_BAD_REQUEST)
+        
+        admin_user.user.set_password(new_password)
+        admin_user.user.save()
+        admin_user.password_changed_at = timezone.now()
+        admin_user.save(update_fields=['password_changed_at'])
+        
+        return Response({"message": "Password reset successfully."})
+
+
+class AdminUserUnlockView(APIView):
+    permission_classes = [has_admin_permission('admin_users.edit')]
+    
+    def post(self, request, pk):
+        try:
+            admin_user = AdminUser.objects.get(pk=pk)
+        except AdminUser.DoesNotExist:
+            return Response({"error": "Admin user not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        admin_user.failed_login_attempts = 0
+        admin_user.locked_until = None
+        admin_user.save(update_fields=['failed_login_attempts', 'locked_until'])
+        
+        return Response({"message": "Account unlocked successfully."})
+
+
+class AdminUserAuditLogsView(generics.ListAPIView):
+    serializer_class = serializers.ModelSerializer
+    permission_classes = [has_admin_permission('audit_logs.view')]
+    
+    def get_queryset(self):
+        admin_user_id = self.kwargs['pk']
+        return AdminAuditLog.objects.filter(admin_user_id=admin_user_id)
+    
+    class Meta:
+        model = AdminAuditLog
+        fields = '__all__'
+
+
+class AdminAuthLoginView(APIView):
+    permission_classes = []
+    
+    def post(self, request):
+        from .permissions import AdminAuthenticationBackend
+        backend = AdminAuthenticationBackend()
+        email = request.data.get('email')
+        password = request.data.get('password')
+        
+        if not email or not password:
+            return Response(
+                {"error": "Email and password are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        user = backend.authenticate(request, username=email, password=password)
+        
+        if user:
+            token, _ = Token.objects.get_or_create(user=user)
+            log_admin_action(request, 'login', 'auth', user.pk,
+                             resource_repr=f'{user.username} ({user.email})',
+                             metadata={'actor_type': 'admin'})
+            admin_profile = user.admin_profile_rel
+            return Response({
+                "token": token.key,
+                "user": {
+                    "id": user.id,
+                    "username": user.username,
+                    "email": user.email,
+                    "first_name": user.first_name,
+                    "last_name": user.last_name,
+                    "employee_id": admin_profile.employee_id,
+                    "department": admin_profile.department,
+                    "groups": [g.name for g in admin_profile.groups.all()],
+                    "permissions": admin_profile.get_all_permissions(),
+                }
+            })
+        
+        return Response(
+            {"error": "Invalid credentials or account locked."},
+            status=status.HTTP_401_UNAUTHORIZED
+        )
+
+
+class AdminAuthMeView(APIView):
+    permission_classes = [IsAdminUserPerm]
+    
+    def get(self, request):
+        admin_profile = request.user.admin_profile_rel
+        return Response({
+            "user": {
+                "id": request.user.id,
+                "username": request.user.username,
+                "email": request.user.email,
+                "first_name": request.user.first_name,
+                "last_name": request.user.last_name,
+                "employee_id": admin_profile.employee_id,
+                "department": admin_profile.department,
+                "groups": [g.name for g in admin_profile.groups.all()],
+                "permissions": admin_profile.get_all_permissions(),
+            }
+        })
+
+
+class AdminAuthChangePasswordView(APIView):
+    permission_classes = [IsAdminUserPerm]
+    
+    def post(self, request):
+        old_password = request.data.get('old_password')
+        new_password = request.data.get('new_password')
+        
+        if not old_password or not new_password:
+            return Response(
+                {"error": "Old and new passwords are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        if not request.user.check_password(old_password):
+            return Response(
+                {"error": "Current password is incorrect."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        request.user.set_password(new_password)
+        request.user.save()
+        
+        admin_profile = request.user.admin_profile_rel
+        admin_profile.password_changed_at = timezone.now()
+        admin_profile.save(update_fields=['password_changed_at'])
+        log_admin_action(request, 'password_reset', 'auth', request.user.pk,
+                         resource_repr=f'{request.user.username} ({request.user.email})')
+        return Response({"message": "Password changed successfully."})
+
+
+class AdminAuthLogoutView(APIView):
+    permission_classes = [IsAdminUserPerm]
+    
+    def post(self, request):
+        log_admin_action(request, 'logout', 'auth', request.user.pk,
+                         resource_repr=f'{request.user.username} ({request.user.email})')
+        # Delete the token to invalidate the session
+        if hasattr(request.user, 'auth_token'):
+            request.user.auth_token.delete()
+        return Response({"message": "Logged out successfully."})
+
+
+class AdminAuditLogSerializer(serializers.ModelSerializer):
+    admin_user_name = serializers.SerializerMethodField()
+    actor_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AdminAuditLog
+        fields = '__all__'
+
+    def get_admin_user_name(self, obj):
+        if obj.admin_user_id and obj.admin_user and obj.admin_user.user:
+            u = obj.admin_user.user
+            return u.username or u.email
+        return obj.metadata.get('actor_username') or 'System'
+
+    def get_actor_label(self, obj):
+        if obj.admin_user_id and obj.admin_user and obj.admin_user.user:
+            return 'Admin'
+        return 'Participant'
+
+
+class AdminAuditLogListView(generics.ListAPIView):
+    queryset = AdminAuditLog.objects.select_related('admin_user__user')
+    serializer_class = AdminAuditLogSerializer
+    permission_classes = [has_admin_permission('audit_logs.view')]
+    
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        action = self.request.query_params.get('action')
+        resource_type = self.request.query_params.get('resource_type')
+        admin_user = self.request.query_params.get('admin_user')
+        start_date = self.request.query_params.get('start_date')
+        end_date = self.request.query_params.get('end_date')
+        participant = self.request.query_params.get('participant')
+        
+        if action:
+            queryset = queryset.filter(action=action)
+        if resource_type:
+            queryset = queryset.filter(resource_type=resource_type)
+        if admin_user:
+            queryset = queryset.filter(
+                Q(admin_user__user__username__icontains=admin_user) |
+                Q(admin_user__user__email__icontains=admin_user) |
+                Q(metadata__actor_username__icontains=admin_user) |
+                Q(metadata__actor_email__icontains=admin_user)
+            )
+        if start_date:
+            queryset = queryset.filter(timestamp__date__gte=start_date)
+        if end_date:
+            queryset = queryset.filter(timestamp__date__lte=end_date)
+        if participant:
+            queryset = queryset.filter(
+                Q(resource_repr__icontains=participant) |
+                Q(metadata__participant__icontains=participant) |
+                Q(metadata__actor_email__icontains=participant) |
+                Q(metadata__actor_username__icontains=participant)
+            )
+
+        return queryset.order_by('-timestamp')
+
+class AdminPhotosPendingView(APIView):
+    """
+    Admin endpoint to get photos pending moderation.
+    """
+    permission_classes = [IsAdminUserPerm]
+
+    def get(self, request):
+        from .models import UserPhoto
+        photos = UserPhoto.objects.filter(moderation_status='pending')
+        from .serializers import UserPhotoSerializer
+        serializer = UserPhotoSerializer(photos, many=True)
+        return Response(serializer.data)
+
+
+class AdminPhotoModerateView(APIView):
+    """
+    Admin endpoint to moderate (approve/reject) a photo.
+    """
+    permission_classes = [has_admin_permission('photos.approve')]
+
+    def post(self, request, pk):
+        from .models import UserPhoto
+        try:
+            photo = UserPhoto.objects.get(pk=pk)
+        except UserPhoto.DoesNotExist:
+            return Response({"error": "Photo not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        action = request.data.get('action')
+        if action == 'approve':
+            photo.moderation_status = 'approved'
+            photo.save(update_fields=['moderation_status'])
+            log_admin_action(request, 'update', 'photo', photo.pk,
+                             resource_repr=f'photo {photo.pk} of user {photo.user_id}',
+                             changes={'moderation_status': 'approved'},
+                             metadata={'participant_id': photo.user_id})
+            return Response({"message": "Photo approved successfully."})
+        elif action == 'reject':
+            photo.moderation_status = 'rejected'
+            photo.save(update_fields=['moderation_status'])
+            log_admin_action(request, 'update', 'photo', photo.pk,
+                             resource_repr=f'photo {photo.pk} of user {photo.user_id}',
+                             changes={'moderation_status': 'rejected'},
+                             metadata={'participant_id': photo.user_id})
+            return Response({"message": "Photo rejected successfully."})
+        else:
+            return Response({"error": "Invalid action. Use 'approve' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class AdminReportsView(APIView):
+    """
+    Admin endpoint to get reports.
+    """
+    permission_classes = [IsAdminUserPerm]
+
+    def get(self, request):
+        from .models import Report
+        reports = Report.objects.all()[:20]
+        from .serializers import ReportSerializer
+        serializer = ReportSerializer(reports, many=True)
+        return Response(serializer.data)
+
+
+class AdminReportResolveView(APIView):
+    """
+    Admin endpoint to resolve/dismiss a report.
+    """
+    permission_classes = [has_admin_permission('reports.resolve')]
+
+    def post(self, request, pk):
+        from .models import Report
+        try:
+            report = Report.objects.get(pk=pk)
+        except Report.DoesNotExist:
+            return Response({"error": "Report not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        action = request.data.get('action')
+        if action == 'resolve':
+            report.status = 'resolved'
+            report.resolved_by = request.user.admin_profile_rel
+            report.resolved_at = timezone.now()
+            report.save(update_fields=['status', 'resolved_by', 'resolved_at'])
+            log_admin_action(request, 'update', 'report', report.pk,
+                             resource_repr=f'report {report.pk}',
+                             changes={'status': 'resolved'})
+            return Response({"message": "Report resolved successfully."})
+        elif action == 'dismiss':
+            report.status = 'dismissed'
+            report.resolved_by = request.user.admin_profile_rel
+            report.resolved_at = timezone.now()
+            report.save(update_fields=['status', 'resolved_by', 'resolved_at'])
+            log_admin_action(request, 'update', 'report', report.pk,
+                             resource_repr=f'report {report.pk}',
+                             changes={'status': 'dismissed'})
+            return Response({"message": "Report dismissed successfully."})
+        else:
+            return Response({"error": "Invalid action. Use 'resolve' or 'dismiss'."}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class AdminSettingsView(APIView):
+    """
+    Admin endpoint to get settings.
+    """
+    permission_classes = [IsAdminUserPerm]
+
+    def get(self, request):
+        from .models import SystemSetting
+        settings = SystemSetting.objects.all()
+        from .serializers import SystemSettingSerializer
+        serializer = SystemSettingSerializer(settings, many=True)
+        return Response(serializer.data)
+
+    def post(self, request):
+        from .models import SystemSetting
+        from .serializers import SystemSettingSerializer
+        data = request.data
+        if isinstance(data, dict) and 'key' in data:
+            items = [data]
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = [{'key': k, 'value': v} for k, v in data.items()]
+        saved = []
+        for item in items:
+            key = item.get('key')
+            if not key:
+                continue
+            obj, _ = SystemSetting.objects.update_or_create(
+                key=key,
+                defaults={'value': item.get('value', ''),
+                          'description': item.get('description', '')},
+            )
+            saved.append(obj)
+        serializer = SystemSettingSerializer(saved, many=True)
+        return Response(serializer.data)

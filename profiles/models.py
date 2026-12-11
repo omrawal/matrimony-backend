@@ -1,11 +1,9 @@
 from django.db import models
-
-
 from django.utils import timezone
 from django.contrib.auth.models import AbstractUser
 from django.conf import settings
 from django.core.validators import RegexValidator
-from datetime import date
+from datetime import date, timedelta
 
 
 class CustomUser(AbstractUser):
@@ -81,6 +79,16 @@ class CustomUser(AbstractUser):
 
     education = models.CharField(max_length=255, null=True, blank=True)
     profession = models.CharField(max_length=255, null=True, blank=True)
+
+    # --- Admin User Fields ---
+    is_admin_user = models.BooleanField(default=False)  # Distinguishes admin from candidate
+    admin_profile = models.OneToOneField(
+        'AdminUser',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='custom_admin_user'  # Changed related_name to resolve conflict
+    )
 
     @property
     def age(self):
@@ -171,6 +179,12 @@ class ProfileViewLog(models.Model):
 
 
 class UserPhoto(models.Model):
+    MODERATION_STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+    ]
+    
     user = models.ForeignKey(
         CustomUser, on_delete=models.CASCADE, related_name="photos"
     )
@@ -179,6 +193,11 @@ class UserPhoto(models.Model):
         max_length=255
     )  # Required to delete images from Cloudinary later
     is_profile_pic = models.BooleanField(default=False)
+    moderation_status = models.CharField(
+        max_length=20,
+        choices=MODERATION_STATUS_CHOICES,
+        default='pending'
+    )
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -221,3 +240,197 @@ class Shortlist(models.Model):
 
     def __str__(self):
         return f"{self.user.username} shortlisted {self.shortlisted_user.username}"
+
+
+class Report(models.Model):
+    """User reports for inappropriate content/behavior"""
+    REPORT_TYPES = [
+        ('inappropriate_photos', 'Inappropriate Photos'),
+        ('fake_profile', 'Fake Profile'),
+        ('harassment', 'Harassment'),
+        ('spam', 'Spam'),
+        ('other', 'Other'),
+    ]
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('reviewed', 'Reviewed'),
+        ('resolved', 'Resolved'),
+        ('dismissed', 'Dismissed'),
+    ]
+    
+    reporter = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='reports_made'
+    )
+    reported_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='reports_received'
+    )
+    report_type = models.CharField(max_length=30, choices=REPORT_TYPES)
+    description = models.TextField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    admin_notes = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reports_reviewed'
+    )
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Report by {self.reporter.username} on {self.reported_user.username}"
+
+
+class SystemSetting(models.Model):
+    """System-wide settings"""
+    key = models.CharField(max_length=100, unique=True)
+    value = models.JSONField()
+    description = models.TextField(blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='settings_updated'
+    )
+
+    class Meta:
+        ordering = ['key']
+
+    def __str__(self):
+        return self.key
+
+
+# =============================================================================
+# RBAC Models (Admin Groups, Admin Users, Audit Logs)
+# =============================================================================
+
+class AdminGroup(models.Model):
+    """IAM-like group for admin users"""
+    name = models.CharField(max_length=100, unique=True)
+    description = models.TextField(blank=True)
+    permissions = models.JSONField(default=list)  # List of permission strings
+    is_system_group = models.BooleanField(default=False)  # Protected from deletion
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        'CustomUser', 
+        on_delete=models.SET_NULL, 
+        null=True, 
+        related_name='created_admin_groups'
+    )
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class AdminUser(models.Model):
+    """Internal admin users (NOT matrimony candidates)"""
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='admin_profile_rel'  # Changed related_name to resolve conflict with CustomUser.admin_profile field
+    )
+    employee_id = models.CharField(max_length=50, unique=True)
+    department = models.CharField(max_length=100, blank=True)
+    groups = models.ManyToManyField(AdminGroup, related_name='admin_users', blank=True)
+    is_active = models.BooleanField(default=True)
+    last_login_ip = models.GenericIPAddressField(null=True, blank=True)
+    password_changed_at = models.DateTimeField(null=True, blank=True)
+    failed_login_attempts = models.IntegerField(default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        'CustomUser',
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name='created_admin_users'
+    )
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.user.username} ({self.employee_id})"
+
+    def get_all_permissions(self):
+        """Get all permissions from assigned groups"""
+        perms = set()
+        for group in self.groups.all():
+            perms.update(group.permissions)
+        return list(perms)
+
+    def has_permission(self, perm):
+        """Check if user has specific permission"""
+        return perm in self.get_all_permissions()
+
+    def has_any_permission(self, perms):
+        """Check if user has any of the permissions (supports wildcards)"""
+        user_perms = set(self.get_all_permissions())
+        # Check exact matches first
+        if bool(user_perms.intersection(set(perms))):
+            return True
+        # Check wildcard matches
+        for perm in perms:
+            for user_perm in user_perms:
+                if user_perm.endswith('.*'):
+                    prefix = user_perm[:-2]  # Remove '.*'
+                    if perm.startswith(prefix):
+                        return True
+        return False
+
+
+class AdminAuditLog(models.Model):
+    """Audit trail for all admin actions"""
+    ACTION_TYPES = [
+        ('create', 'Create'),
+        ('update', 'Update'),
+        ('delete', 'Delete'),
+        ('view', 'View'),
+        ('export', 'Export'),
+        ('login', 'Login'),
+        ('logout', 'Logout'),
+        ('password_reset', 'Password Reset'),
+        ('permission_change', 'Permission Change'),
+        ('group_assignment', 'Group Assignment'),
+    ]
+
+    admin_user = models.ForeignKey(
+        AdminUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name='audit_logs'
+    )
+    action = models.CharField(max_length=30, choices=ACTION_TYPES)
+    resource_type = models.CharField(max_length=50)  # e.g., 'user', 'photo', 'admin_group'
+    resource_id = models.CharField(max_length=100, blank=True)
+    resource_repr = models.CharField(max_length=255, blank=True)  # Human-readable
+    changes = models.JSONField(default=dict, blank=True)  # Before/after diff
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.TextField(blank=True)
+    timestamp = models.DateTimeField(auto_now_add=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-timestamp']
+        indexes = [
+            models.Index(fields=['admin_user', '-timestamp']),
+            models.Index(fields=['resource_type', 'resource_id']),
+            models.Index(fields=['action', '-timestamp']),
+        ]
+
+    def __str__(self):
+        return f"{self.admin_user} - {self.action} - {self.resource_type}:{self.resource_id}"
