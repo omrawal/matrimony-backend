@@ -1,6 +1,7 @@
 from datetime import date, timedelta, datetime
 import os
 import time
+import secrets
 from rest_framework.views import APIView
 import cloudinary.utils
 from rest_framework import generics, permissions, serializers, status
@@ -113,6 +114,11 @@ class UserLoginView(generics.GenericAPIView):
                     "user_id": user.id,
                     "username": user.username,
                     "email": user.email,
+                    "is_admin_user": user.is_admin_user,
+                    "is_staff": user.is_staff,
+                    "is_superuser": user.is_superuser,
+                    "is_verified": user.is_verified,
+                    "must_change_password": user.must_change_password,
                 },
                 status=status.HTTP_200_OK,
             )
@@ -1165,10 +1171,10 @@ class AdminUserSerializer(serializers.ModelSerializer):
     group_ids = serializers.ListField(
         child=serializers.IntegerField(), write_only=True, required=False
     )
-    email = serializers.EmailField(source='user.email', read_only=True)
-    username = serializers.CharField(source='user.username', read_only=True)
-    first_name = serializers.CharField(source='user.first_name', read_only=True)
-    last_name = serializers.CharField(source='user.last_name', read_only=True)
+    email = serializers.EmailField(source='user.email', required=False, allow_null=True)
+    username = serializers.CharField(source='user.username')
+    first_name = serializers.CharField(source='user.first_name')
+    last_name = serializers.CharField(source='user.last_name')
     is_superuser = serializers.BooleanField(source='user.is_superuser', read_only=True)
     
     class Meta:
@@ -1178,7 +1184,32 @@ class AdminUserSerializer(serializers.ModelSerializer):
             'is_active', 'last_login_ip', 'failed_login_attempts', 'locked_until',
             'created_at', 'updated_at', 'email', 'username', 'first_name', 'last_name', 'is_superuser'
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at', 'last_login_ip', 'failed_login_attempts', 'locked_until']
+        read_only_fields = ['id', 'created_at', 'updated_at', 'last_login_ip', 'failed_login_attempts', 'locked_until', 'is_superuser']
+    
+    def update(self, instance, validated_data):
+        user_data = {}
+        # Extract user fields
+        if 'user' in validated_data:
+            user_data = validated_data.pop('user')
+        else:
+            # Handle flat structure from source fields
+            for field in ['username', 'first_name', 'last_name', 'email']:
+                if field in validated_data:
+                    user_data[field] = validated_data.pop(field)
+        
+        # Update user if there are user fields
+        if user_data:
+            user = instance.user
+            for attr, value in user_data.items():
+                setattr(user, attr, value)
+            user.save()
+        
+        # Update admin user fields
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        instance.save()
+        
+        return instance
 
 
 class AdminUserListCreateView(generics.ListCreateAPIView):
@@ -1255,6 +1286,298 @@ class AdminUserAuditLogsView(generics.ListAPIView):
         fields = '__all__'
 
 
+class AdminStaffUserListView(generics.ListAPIView):
+    """
+    List all staff users (admin users who are not superusers).
+    Excludes superusers from the list.
+    """
+    serializer_class = AdminUserSerializer
+    permission_classes = [has_admin_permission('admin_users.view')]
+    
+    def get_queryset(self):
+        return AdminUser.objects.select_related('user').prefetch_related('groups').filter(
+            user__is_superuser=False
+        )
+
+
+class AdminStaffUserDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """
+    Manage individual staff user:
+    - Change username
+    - Reset password
+    - Delete (only non-superusers)
+    - Cannot change superuser's password or permissions
+    """
+    queryset = AdminUser.objects.select_related('user').prefetch_related('groups')
+    serializer_class = AdminUserSerializer
+    permission_classes = [has_admin_permission('admin_users.view', 'admin_users.edit', 'admin_users.delete')]
+    
+    def get_permissions(self):
+        if self.request.method in ['PUT', 'PATCH']:
+            return [has_admin_permission('admin_users.edit')()]
+        elif self.request.method == 'DELETE':
+            return [has_admin_permission('admin_users.delete')()]
+        return [has_admin_permission('admin_users.view')()]
+    
+    def get_object(self):
+        obj = super().get_object()
+        # Prevent modification of superusers
+        if obj.user.is_superuser:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Cannot modify superuser accounts.")
+        return obj
+    
+    def update(self, request, *args, **kwargs):
+        # Prevent changing superuser's password or permissions
+        partial = kwargs.pop('partial', False)
+        instance = self.get_object()
+        
+        # Check if trying to change password or permissions for superuser
+        if instance.user.is_superuser:
+            if 'password' in request.data or 'group_ids' in request.data or 'is_active' in request.data:
+                return Response(
+                    {"error": "Cannot change superuser's password, permissions, or active status."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+        
+        return super().update(request, *args, **kwargs)
+    
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        # Prevent deletion of superusers
+        if instance.user.is_superuser:
+            return Response(
+                {"error": "Cannot delete superuser accounts."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        return super().destroy(request, *args, **kwargs)
+
+
+class AdminStaffUserResetPasswordView(APIView):
+    """
+    Reset password for a staff user (non-superuser only).
+    Returns a temporary password.
+    """
+    permission_classes = [has_admin_permission('admin_users.reset_password')]
+    
+    def post(self, request, pk):
+        try:
+            admin_user = AdminUser.objects.get(pk=pk)
+        except AdminUser.DoesNotExist:
+            return Response({"error": "Staff user not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        # Prevent resetting superuser password
+        if admin_user.user.is_superuser:
+            return Response(
+                {"error": "Cannot reset superuser's password."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        
+        # Generate temp password
+        temp_password = generate_temp_password()
+        
+        admin_user.user.set_password(temp_password)
+        admin_user.user.must_change_password = True
+        admin_user.user.save(update_fields=['password', 'must_change_password'])
+        admin_user.password_changed_at = timezone.now()
+        admin_user.save(update_fields=['password_changed_at'])
+        
+        # Log the action
+        log_admin_action(request, 'password_reset', 'admin_user', admin_user.pk,
+                         resource_repr=f'{admin_user.user.username} ({admin_user.user.email})',
+                         metadata={'actor_type': 'admin', 'temp_password_generated': True})
+        
+        return Response({
+            "message": "Password reset successfully.",
+            "temp_password": temp_password,
+            "user": {
+                "id": admin_user.user.id,
+                "username": admin_user.user.username,
+                "email": admin_user.user.email,
+                "first_name": admin_user.user.first_name,
+                "last_name": admin_user.user.last_name,
+            }
+        })
+
+
+def generate_temp_password(length=12):
+    """Generate a secure temporary password."""
+    alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*'
+    return ''.join(secrets.choice(alphabet) for _ in range(length))
+
+
+class AdminCreateStaffUserView(APIView):
+    """
+    Create a new staff (admin) user with a temporary password.
+    Assigns the 'Viewers' group by default.
+    """
+    permission_classes = [has_admin_permission('admin_users.create')]
+    
+    def post(self, request):
+        data = request.data
+        
+        # Required fields
+        required = ['first_name', 'last_name']
+        missing = [f for f in required if not data.get(f)]
+        if missing:
+            return Response(
+                {"error": f"Missing required fields: {', '.join(missing)}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        
+        first_name = data.get('first_name').strip()
+        last_name = data.get('last_name').strip()
+        
+        # Generate unique username: firstname_lastname, firstname1_lastname, firstname2_lastname, ...
+        base_username = f"{first_name.lower()}_{last_name.lower()}"
+        username = base_username
+        counter = 1
+        while CustomUser.objects.filter(username__iexact=username).exists():
+            username = f"{base_username}{counter}"
+            counter += 1
+        
+        # Generate temp password
+        temp_password = generate_temp_password()
+        
+        # Create the CustomUser (email optional)
+        user = CustomUser(
+            email=data.get('email', '').strip().lower() or None,
+            username=username,
+            staff_username=username,  # Store firstname_lastname format for login
+            first_name=first_name,
+            last_name=last_name,
+            is_admin_user=True,
+            is_verified=True,  # staff users are verified by default
+            must_change_password=True,
+        )
+        user.set_password(temp_password)
+        user.save()
+        
+        # Update username to BSS format
+        user.username = f"BSS{user.pk:04d}"
+        user.save(update_fields=['username'])
+        
+        # Create AdminUser profile
+        admin_user = AdminUser.objects.create(
+            user=user,
+            employee_id=f"STF{user.pk:04d}",
+            department=data.get('department', 'General'),
+            created_by=request.user,
+        )
+        
+        # Assign 'Viewers' group by default
+        viewers_group = AdminGroup.objects.filter(name__iexact='Viewers').first()
+        if viewers_group:
+            admin_user.groups.add(viewers_group)
+        
+        # Log the action
+        log_admin_action(request, 'create', 'admin_user', admin_user.pk,
+                         resource_repr=f'{user.username} ({user.email})',
+                         metadata={'actor_type': 'admin', 'temp_password_generated': True})
+        
+        return Response({
+            "message": "Staff user created successfully.",
+            "user": {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email,
+                "first_name": user.first_name,
+                "last_name": user.last_name,
+                "employee_id": admin_user.employee_id,
+                "department": admin_user.department,
+                "groups": [g.name for g in admin_user.groups.all()],
+            },
+            "temp_password": temp_password,
+        }, status=status.HTTP_201_CREATED)
+
+
+class AdminResetUserPasswordView(APIView):
+    """
+    Reset password for any user (admin or regular) and return a temp password.
+    Sets must_change_password=True so user must change on next login.
+    """
+    permission_classes = [has_admin_permission('admin_users.reset_password')]
+    
+    def post(self, request, pk):
+        try:
+            user = CustomUser.objects.get(pk=pk)
+        except CustomUser.DoesNotExist:
+            return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+        
+        # Generate temp password
+        temp_password = generate_temp_password()
+        
+        user.set_password(temp_password)
+        user.must_change_password = True
+        user.save(update_fields=['password', 'must_change_password'])
+        
+        # If this is an admin user, update their AdminUser profile too
+        try:
+            admin_profile = user.admin_profile_rel
+            admin_profile.password_changed_at = timezone.now()
+            admin_profile.save(update_fields=['password_changed_at'])
+        except AttributeError:
+            pass
+        
+        # Log the action
+        log_admin_action(request, 'password_reset', 'user', user.pk,
+                         resource_repr=f'{user.username} ({user.email})',
+                         metadata={'actor_type': 'admin', 'temp_password_generated': True})
+        
+        return Response({
+            "message": "Password reset successfully.",
+            "temp_password": temp_password,
+            "user": {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email,
+                "first_name": user.first_name,
+                "last_name": user.last_name,
+            }
+        })
+
+
+class UserChangePasswordView(APIView):
+    """
+    User-facing password change endpoint (for forced password change on first login).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    
+    def post(self, request):
+        old_password = request.data.get('old_password')
+        new_password = request.data.get('new_password')
+        
+        if not old_password or not new_password:
+            return Response(
+                {"error": "Old and new passwords are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        if not request.user.check_password(old_password):
+            return Response(
+                {"error": "Current password is incorrect."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        request.user.set_password(new_password)
+        request.user.must_change_password = False
+        request.user.save(update_fields=['password', 'must_change_password'])
+        
+        # If admin user, update their profile too
+        try:
+            admin_profile = request.user.admin_profile_rel
+            admin_profile.password_changed_at = timezone.now()
+            admin_profile.save(update_fields=['password_changed_at'])
+        except AttributeError:
+            pass
+        
+        log_admin_action(request, 'password_reset', 'auth', request.user.pk,
+                         resource_repr=f'{request.user.username} ({request.user.email})',
+                         metadata={'actor_type': 'participant' if not request.user.is_admin_user else 'admin'})
+        
+        return Response({"message": "Password changed successfully."})
+
+
 class AdminAuthLoginView(APIView):
     permission_classes = []
     
@@ -1315,6 +1638,7 @@ class AdminAuthMeView(APIView):
                 "department": admin_profile.department,
                 "groups": [g.name for g in admin_profile.groups.all()],
                 "permissions": admin_profile.get_all_permissions(),
+                "must_change_password": request.user.must_change_password,
             }
         })
 
@@ -1554,3 +1878,80 @@ class AdminSettingsView(APIView):
             saved.append(obj)
         serializer = SystemSettingSerializer(saved, many=True)
         return Response(serializer.data)
+
+
+class CommunityListView(APIView):
+    """
+    Get list of communities/castes for the homepage
+    """
+    permission_classes = [permissions.AllowAny]
+    
+    def get(self, request):
+        # Get distinct castes from verified users
+        communities = CustomUser.objects.filter(
+            is_verified=True,
+            is_hidden=False
+        ).exclude(
+            cast__isnull=True
+        ).exclude(
+            cast__iexact='any'
+        ).exclude(
+            cast__exact=''
+        ).values_list('cast', flat=True).distinct().order_by('cast')
+        
+        # Format as list of objects with name and count
+        community_data = []
+        for community in communities:
+            count = CustomUser.objects.filter(
+                cast=community,
+                is_verified=True,
+                is_hidden=False
+            ).count()
+            community_data.append({
+                'name': community,
+                'count': count
+            })
+        
+        return Response(community_data)
+
+
+class StatsView(APIView):
+    """
+    Get platform statistics for the homepage
+    """
+    permission_classes = [permissions.AllowAny]
+    
+    def get(self, request):
+        total_profiles = CustomUser.objects.filter(
+            is_verified=True,
+            is_hidden=False,
+            is_superuser=False,
+            is_admin_user=False
+        ).count()
+        male_profiles = CustomUser.objects.filter(
+            is_verified=True, is_hidden=False, is_superuser=False,
+            is_admin_user=False, gender="male"
+        ).count()
+        female_profiles = CustomUser.objects.filter(
+            is_verified=True, is_hidden=False, is_superuser=False,
+            is_admin_user=False, gender="female"
+        ).count()
+
+        return Response({
+            'total_profiles': total_profiles,
+            'male_profiles': male_profiles,
+            'female_profiles': female_profiles,
+            'years_of_service': 51
+        })
+
+
+class SuccessStoryListView(APIView):
+    """
+    Get success stories/testimonials for the homepage
+    """
+    permission_classes = [permissions.AllowAny]
+    
+    def get(self, request):
+        # For now, return empty array - in a real app this would be a separate model
+        # You can add a SuccessStory model later
+        return Response([])

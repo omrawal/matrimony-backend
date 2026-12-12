@@ -24,6 +24,9 @@ class CustomUser(AbstractUser):
         validators=[phone_regex], max_length=10, unique=True, null=True, blank=True
     )
 
+    # Override email to make it nullable for staff users
+    email = models.EmailField(blank=True, null=True, unique=True)
+
     first_name = models.CharField(max_length=150)
     last_name = models.CharField(max_length=150)
     date_of_birth = models.DateField(null=True, blank=True)
@@ -82,6 +85,17 @@ class CustomUser(AbstractUser):
 
     # --- Admin User Fields ---
     is_admin_user = models.BooleanField(default=False)  # Distinguishes admin from candidate
+    must_change_password = models.BooleanField(
+        default=False,
+        help_text="When True, the user must pick a new password on next login (temp-password flow).",
+    )
+    staff_username = models.CharField(
+        max_length=150,
+        null=True,
+        blank=True,
+        unique=True,
+        help_text="Username in firstname_lastname format for staff login (e.g., john_doe, john_doe1)"
+    )
     admin_profile = models.OneToOneField(
         'AdminUser',
         on_delete=models.SET_NULL,

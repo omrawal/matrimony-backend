@@ -99,6 +99,8 @@ class UserSerializer(serializers.ModelSerializer):
             "is_verified",
             "verification_status",
             "is_staff",
+            "is_admin_user",
+            "must_change_password",
             "album",
             "is_hidden",
             "is_shortlisted",  # Added here

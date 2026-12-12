@@ -51,15 +51,47 @@ class AdminAuthenticationBackend:
     """
     Separate authentication for admin users.
     Uses email + password, checks AdminUser.is_active, handles lockout.
+    Also supports firstname_lastname format for staff users.
     """
     def authenticate(self, request, username=None, password=None, **kwargs):
         from django.contrib.auth import get_user_model
         User = get_user_model()
         
+        user = None
+        
+        # Try email first (for superusers and admins with email)
         try:
-            # Admin users login with email
             user = User.objects.get(email__iexact=username, is_admin_user=True)
         except User.DoesNotExist:
+            pass
+        
+        # If not found, try staff_username (firstname_lastname format)
+        if not user:
+            try:
+                user = User.objects.get(staff_username__iexact=username, is_admin_user=True)
+            except User.DoesNotExist:
+                pass
+        
+        # If still not found, try firstname_lastname format for staff users
+        if not user and '_' in username:
+            # Check if it matches firstname_lastname pattern
+            parts = username.split('_')
+            if len(parts) >= 2:
+                first_name = parts[0]
+                last_name = '_'.join(parts[1:])  # Handle cases like firstname1_lastname
+                try:
+                    user = User.objects.get(
+                        first_name__iexact=first_name,
+                        last_name__iexact=last_name,
+                        is_admin_user=True
+                    )
+                except User.DoesNotExist:
+                    pass
+                except User.MultipleObjectsReturned:
+                    # If multiple matches, fall through to email check
+                    pass
+        
+        if not user:
             return None
 
         # Check admin profile exists and is active

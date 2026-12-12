@@ -38,11 +38,22 @@ from .views import (
     AdminUserResetPasswordView,
     AdminUserUnlockView,
     AdminUserAuditLogsView,
+    AdminCreateStaffUserView,
+    AdminResetUserPasswordView,
+    UserChangePasswordView,
     AdminAuthLoginView,
     AdminAuthMeView,
     AdminAuthChangePasswordView,
     AdminAuthLogoutView,
     AdminAuditLogListView,
+    # Staff management views
+    AdminStaffUserListView,
+    AdminStaffUserDetailView,
+    AdminStaffUserResetPasswordView,
+    # Homepage data views
+    CommunityListView,
+    StatsView,
+    SuccessStoryListView,
 )
 
 urlpatterns = [
@@ -90,9 +101,22 @@ urlpatterns = [
     path("admin/users/<int:pk>/reset-password/", AdminUserResetPasswordView.as_view()),
     path("admin/users/<int:pk>/unlock/", AdminUserUnlockView.as_view()),
     path("admin/users/<int:pk>/audit-logs/", AdminUserAuditLogsView.as_view()),
+    # Staff user creation & password reset
+    path("admin/create-staff/", AdminCreateStaffUserView.as_view()),
+    path("admin/reset-user-password/<int:pk>/", AdminResetUserPasswordView.as_view()),
+    # User-facing password change (for forced first-login change)
+    path("change-password/", UserChangePasswordView.as_view()),
     path("admin/auth/login/", AdminAuthLoginView.as_view()),
     path("admin/auth/me/", AdminAuthMeView.as_view()),
     path("admin/auth/change-password/", AdminAuthChangePasswordView.as_view()),
     path("admin/auth/logout/", AdminAuthLogoutView.as_view()),
     path("admin/audit-logs/", AdminAuditLogListView.as_view()),
+    # Staff management endpoints
+    path("admin/staff/", AdminStaffUserListView.as_view()),
+    path("admin/staff/<int:pk>/", AdminStaffUserDetailView.as_view()),
+    path("admin/staff/<int:pk>/reset-password/", AdminStaffUserResetPasswordView.as_view()),
+    # Homepage data endpoints
+    path("communities/", CommunityListView.as_view()),
+    path("stats/", StatsView.as_view()),
+    path("success-stories/", SuccessStoryListView.as_view()),
 ]
