@@ -39,21 +39,45 @@ class UserList(generics.ListCreateAPIView):
             opposite_gender = "female" if user.gender == "male" else "male"
             queryset = queryset.filter(gender=opposite_gender)
         
-        if user.pref_age_min and user.pref_age_max:
-            today = date.today()
-            min_dob = today - timedelta(days=(user.pref_age_max + 1) * 365.25)
-            max_dob = today - timedelta(days=user.pref_age_min * 365.25)
-            
-            # FIX: Include users who match the age range OR existing test users with no DOB
-            queryset = queryset.filter(
-                Q(date_of_birth__range=[min_dob, max_dob]) | Q(date_of_birth__isnull=True)
-            )
+        # Check if user has populated preferences
+        has_preferences = (
+            user.pref_age_min and user.pref_age_max and
+            user.pref_age_min != 18 and user.pref_age_max != 40
+        ) or (user.pref_location and user.pref_location.lower() != "any") or \
+           (user.pref_cast and user.pref_cast.lower() != "any")
 
-        if user.pref_location and user.pref_location.lower() != "any":
-            queryset = queryset.filter(location__icontains=user.pref_location)
+        if has_preferences:
+            # Use user's explicit preferences
+            if user.pref_age_min and user.pref_age_max:
+                today = date.today()
+                min_dob = today - timedelta(days=(user.pref_age_max + 1) * 365.25)
+                max_dob = today - timedelta(days=user.pref_age_min * 365.25)
+                
+                queryset = queryset.filter(
+                    Q(date_of_birth__range=[min_dob, max_dob]) | Q(date_of_birth__isnull=True)
+                )
 
-        if user.pref_cast and user.pref_cast.lower() != "any":
+            if user.pref_location and user.pref_location.lower() != "any":
+                queryset = queryset.filter(location__icontains=user.pref_location)
+
+            if user.pref_cast and user.pref_cast.lower() != "any":
                 queryset = queryset.filter(cast__icontains=user.pref_cast)
+        else:
+            # Default: age ± 2 years from user's age, latest registration first
+            if user.date_of_birth:
+                user_age = user.age
+                if user_age:
+                    today = date.today()
+                    min_age = max(18, user_age - 2)
+                    max_age = user_age + 2
+                    min_dob = today - timedelta(days=(max_age + 1) * 365.25)
+                    max_dob = today - timedelta(days=min_age * 365.25)
+                    queryset = queryset.filter(
+                        Q(date_of_birth__range=[min_dob, max_dob]) | Q(date_of_birth__isnull=True)
+                    )
+
+        # Order by latest registration first
+        queryset = queryset.order_by('-date_joined')
         return queryset
 
 
@@ -429,6 +453,20 @@ class AdminManageUserPhotosView(APIView):
                 return Response(
                     {"error": "URL is required."}, status=status.HTTP_400_BAD_REQUEST
                 )
+
+            # --- ID PROOF ACTIONS ---
+            if action == "add-id-proof":
+                from .models import IDProof
+                IDProof.objects.create(user=user, image_url=url)
+                return Response({"message": "ID Proof added by admin successfully."})
+
+            elif action == "delete-id-proof":
+                from .models import IDProof
+                id_proof = user.id_proofs.filter(image_url=url).first()
+                if id_proof:
+                    id_proof.delete()
+                    return Response({"message": "ID Proof deleted by admin."})
+                return Response({"error": "ID Proof not found."}, status=status.HTTP_404_NOT_FOUND)
 
             # --- NEW: ADD PHOTO ACTION ---
             if action == "add":
@@ -1955,3 +1993,46 @@ class SuccessStoryListView(APIView):
         # For now, return empty array - in a real app this would be a separate model
         # You can add a SuccessStory model later
         return Response([])
+
+
+class SearchFiltersView(APIView):
+    """
+    Get dynamic filter options for the Search page
+    Returns distinct values from verified profiles for education, city, community, etc.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    
+    def get(self, request):
+        # Base queryset: verified, non-hidden, non-superuser, non-admin users
+        base_qs = CustomUser.objects.filter(
+            is_verified=True,
+            is_hidden=False,
+            is_superuser=False,
+            is_admin_user=False
+        )
+        
+        # Get distinct values for each filter
+        educations = base_qs.exclude(education__isnull=True).exclude(education__exact='').values_list('education', flat=True).distinct().order_by('education')
+        cities = base_qs.exclude(location__isnull=True).exclude(location__exact='').values_list('location', flat=True).distinct().order_by('location')
+        communities = base_qs.exclude(cast__isnull=True).exclude(cast__exact='').exclude(cast__iexact='any').values_list('cast', flat=True).distinct().order_by('cast')
+        professions = base_qs.exclude(profession__isnull=True).exclude(profession__exact='').values_list('profession', flat=True).distinct().order_by('profession')
+        diets = base_qs.exclude(diet__isnull=True).exclude(diet__exact='').values_list('diet', flat=True).distinct().order_by('diet')
+        drinks = base_qs.exclude(drink__isnull=True).exclude(drink__exact='').values_list('drink', flat=True).distinct().order_by('drink')
+        astrologies = base_qs.exclude(astrology__isnull=True).exclude(astrology__exact='').values_list('astrology', flat=True).distinct().order_by('astrology')
+        
+        # Get age range
+        from django.db.models import Min, Max
+        age_stats = base_qs.exclude(date_of_birth__isnull=True).aggregate(
+            min_age=Min('date_of_birth'),
+            max_age=Max('date_of_birth')
+        )
+        
+        return Response({
+            'educations': list(educations),
+            'cities': list(cities),
+            'communities': list(communities),
+            'professions': list(professions),
+            'diets': list(diets),
+            'drinks': list(drinks),
+            'astrologies': list(astrologies),
+        })

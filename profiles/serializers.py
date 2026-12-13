@@ -59,6 +59,7 @@ class UserSerializer(serializers.ModelSerializer):
     # )
     profile_picture = serializers.SerializerMethodField()
     verification_status = serializers.SerializerMethodField()
+    id_proofs = serializers.SerializerMethodField()
     is_shortlisted = serializers.SerializerMethodField()
 
     class Meta:
@@ -94,6 +95,17 @@ class UserSerializer(serializers.ModelSerializer):
             "drink",
             "mother_name",
             "father_name",
+            "mother_occupation",
+            "father_occupation",
+            "siblings",
+            "family_type",
+            "family_values",
+            "family_location",
+            "mother_tongue",
+            "body_type",
+            "marital_status",
+            "manglik",
+            "shani",
             "password",
             "profile_picture",
             "is_verified",
@@ -102,6 +114,7 @@ class UserSerializer(serializers.ModelSerializer):
             "is_admin_user",
             "must_change_password",
             "album",
+            "id_proofs",
             "is_hidden",
             "is_shortlisted",  # Added here
         ]
@@ -157,10 +170,21 @@ class UserSerializer(serializers.ModelSerializer):
     def get_verification_status(self, obj):
         if obj.is_verified:
             return "verified"
-        # If they are not verified, but have at least 1 ID proof, they are pending
-        if obj.id_proofs.exists():
-            return "pending"
-        return "unverified"
+        # If they are not verified, ID proof status is admin-only
+        request = self.context.get("request")
+        if request and request.user and request.user.is_authenticated and request.user.is_staff:
+            if obj.id_proofs.exists():
+                return "pending"
+            return "unverified"
+        # Regular users see "verified" or "unverified" but not pending ID proof status
+        return "verified" if obj.is_verified else "unverified"
+
+    def get_id_proofs(self, obj):
+        # Only return ID proofs for admin/staff users
+        request = self.context.get("request")
+        if request and request.user and request.user.is_authenticated and request.user.is_staff:
+            return [proof.image_url for proof in obj.id_proofs.all()]
+        return []
 
     def get_album(self, obj):
         return [photo.image_url for photo in obj.photos.all()]

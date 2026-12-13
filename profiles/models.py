@@ -75,6 +75,13 @@ class CustomUser(AbstractUser):
     )  # e.g., Never, Occasionally
     mother_name = models.CharField(max_length=150, null=True, blank=True)
     father_name = models.CharField(max_length=150, null=True, blank=True)
+    mother_occupation = models.CharField(max_length=150, null=True, blank=True)
+    father_occupation = models.CharField(max_length=150, null=True, blank=True)
+    siblings = models.CharField(max_length=255, null=True, blank=True)
+    family_type = models.CharField(max_length=50, null=True, blank=True)
+    family_values = models.CharField(max_length=50, null=True, blank=True)
+    family_location = models.CharField(max_length=255, null=True, blank=True)
+    mother_tongue = models.CharField(max_length=100, null=True, blank=True)
 
     mother_contact = models.CharField(max_length=15, null=True, blank=True)
     father_contact = models.CharField(max_length=15, null=True, blank=True)
@@ -82,6 +89,14 @@ class CustomUser(AbstractUser):
 
     education = models.CharField(max_length=255, null=True, blank=True)
     profession = models.CharField(max_length=255, null=True, blank=True)
+
+    # Horoscope fields
+    manglik = models.CharField(max_length=50, null=True, blank=True, default='any')
+    shani = models.CharField(max_length=50, null=True, blank=True, default='any')
+
+    # Physical attributes
+    body_type = models.CharField(max_length=50, null=True, blank=True)
+    marital_status = models.CharField(max_length=50, null=True, blank=True, default='never_married')
 
     # --- Admin User Fields ---
     is_admin_user = models.BooleanField(default=False)  # Distinguishes admin from candidate

@@ -54,6 +54,8 @@ from .views import (
     CommunityListView,
     StatsView,
     SuccessStoryListView,
+    # Search filters
+    SearchFiltersView,
 )
 
 urlpatterns = [
@@ -119,4 +121,6 @@ urlpatterns = [
     path("communities/", CommunityListView.as_view()),
     path("stats/", StatsView.as_view()),
     path("success-stories/", SuccessStoryListView.as_view()),
+    # Search filters
+    path("search/filters/", SearchFiltersView.as_view()),
 ]
