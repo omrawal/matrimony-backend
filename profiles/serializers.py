@@ -48,7 +48,7 @@ class UserSerializer(serializers.ModelSerializer):
         return value
     gender = serializers.ChoiceField(choices=CustomUser.GENDER_CHOICES, required=True)
     age = serializers.ReadOnlyField()
-    date_of_birth = IndianDateField(required=True, write_only=True)
+    date_of_birth = IndianDateField(required=True)
 
     # Custom read-only field computed at runtime
     full_name = serializers.SerializerMethodField()
@@ -176,8 +176,11 @@ class UserSerializer(serializers.ModelSerializer):
             if obj.id_proofs.exists():
                 return "pending"
             return "unverified"
-        # Regular users see "verified" or "unverified" but not pending ID proof status
-        return "verified" if obj.is_verified else "unverified"
+        # Regular users: if they have submitted ID proofs but not yet
+        # verified, show "pending" only when viewing THEIR OWN profile.
+        if obj.id_proofs.exists() and obj.id == request.user.id:
+            return "pending"
+        return "unverified"
 
     def get_id_proofs(self, obj):
         # Only return ID proofs for admin/staff users
