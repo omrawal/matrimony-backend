@@ -11,6 +11,7 @@ from rest_framework.authtoken.models import Token
 from django.contrib.auth import authenticate, login, logout
 from django.utils import timezone
 from django.db.models import Q
+from django.db import transaction
 from django.http import HttpResponse, StreamingHttpResponse
 
 from .models import (
@@ -423,14 +424,16 @@ class AdminUserManagementView(APIView):
         users = CustomUser.objects.filter(
             is_verified=True, is_superuser=False
         ).order_by("-date_joined")
-        serializer = UserSerializer(users, many=True)
+        serializer = UserSerializer(users, many=True, context={"request": request})
         return Response(serializer.data)
 
     def patch(self, request, user_id):
         # Allow admin to update any text details or toggle 'is_hidden'
         try:
             user = CustomUser.objects.get(id=user_id)
-            serializer = UserSerializer(user, data=request.data, partial=True)
+            serializer = UserSerializer(
+                user, data=request.data, partial=True, context={"request": request}
+            )
             if serializer.is_valid():
                 serializer.save()
                 return Response(serializer.data)
@@ -456,17 +459,36 @@ class AdminManageUserPhotosView(APIView):
 
             # --- ID PROOF ACTIONS ---
             if action == "add-id-proof":
-                from .models import IDProof
                 IDProof.objects.create(user=user, image_url=url)
                 return Response({"message": "ID Proof added by admin successfully."})
 
             elif action == "delete-id-proof":
-                from .models import IDProof
                 id_proof = user.id_proofs.filter(image_url=url).first()
                 if id_proof:
                     id_proof.delete()
                     return Response({"message": "ID Proof deleted by admin."})
                 return Response({"error": "ID Proof not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            elif action == "move-to-id-proof":
+                photo = user.photos.filter(image_url=url).first()
+                if not photo:
+                    return Response(
+                        {"error": "Profile photo not found."},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+
+                with transaction.atomic():
+                    IDProof.objects.get_or_create(user=user, image_url=url)
+                    was_profile_pic = photo.is_profile_pic
+                    photo.delete()
+                    if was_profile_pic:
+                        next_photo = user.photos.first()
+                        if next_photo:
+                            next_photo.is_profile_pic = True
+                            next_photo.save(update_fields=["is_profile_pic"])
+                return Response(
+                    {"message": "Photo moved to confidential ID proofs."}
+                )
 
             # --- NEW: ADD PHOTO ACTION ---
             if action == "add":
