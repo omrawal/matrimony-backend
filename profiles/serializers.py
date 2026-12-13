@@ -183,9 +183,9 @@ class UserSerializer(serializers.ModelSerializer):
         return "unverified"
 
     def get_id_proofs(self, obj):
-        # Only return ID proofs for admin/staff users
+        # Only return ID proofs for admin users
         request = self.context.get("request")
-        if request and request.user and request.user.is_authenticated and request.user.is_staff:
+        if request and request.user and request.user.is_authenticated and request.user.is_admin_user:
             return [proof.image_url for proof in obj.id_proofs.all()]
         return []
 
