@@ -5,6 +5,7 @@ import secrets
 from rest_framework.views import APIView
 import cloudinary.utils
 from rest_framework import generics, permissions, serializers, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.permissions import IsAdminUser
 from rest_framework.authtoken.models import Token
@@ -12,7 +13,7 @@ from django.contrib.auth import authenticate, login, logout
 from django.utils import timezone
 from django.db.models import Q
 from django.db import transaction
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import Http404, HttpResponse, StreamingHttpResponse
 
 from .models import (
     ContactViewLog, CustomUser, IDProof, ProfileViewLog, Shortlist, UserPhoto,
@@ -24,7 +25,7 @@ from .serializers import (
     UserSerializer,
 )
 from .permissions import IsAdminUser as IsAdminUserPerm, HasAdminPermission, has_admin_permission, IsSuperUser
-from .audit import log_admin_action
+from .audit import log_admin_action, log_participant_action
 
 class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
@@ -81,11 +82,33 @@ class UserList(generics.ListCreateAPIView):
         queryset = queryset.order_by('-date_joined')
         return queryset
 
-
 class UserDetail(generics.RetrieveUpdateDestroyAPIView):
     queryset = CustomUser.objects.exclude(is_superuser=True)
     serializer_class = UserSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_object(self):
+        instance = super().get_object()
+        user = self.request.user
+        if (
+            self.request.method in {"PUT", "PATCH", "DELETE"}
+            and instance.pk != user.pk
+            and not (user.is_admin_user or user.is_staff or user.is_superuser)
+        ):
+            raise PermissionDenied("You can only edit your own profile.")
+        if (
+            self.request.method == "GET"
+            and instance.pk != user.pk
+            and not (user.is_admin_user or user.is_staff or user.is_superuser)
+            and (
+                not instance.is_verified
+                or instance.is_hidden
+                or not instance.visibility_expires_at
+                or instance.visibility_expires_at < timezone.now()
+            )
+        ):
+            raise Http404("Profile is not currently visible.")
+        return instance
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()  # The host user
@@ -96,8 +119,30 @@ class UserDetail(generics.RetrieveUpdateDestroyAPIView):
             ProfileViewLog.objects.update_or_create(
                 visitor=visitor, host=instance, defaults={"timestamp": timezone.now()}
             )
+            target_name = instance.get_full_name() or instance.username
+            log_participant_action(
+                request, "view", "profile", instance.pk,
+                resource_repr=f"{target_name} ({instance.username})",
+                metadata={
+                    "event_type": "profile_view",
+                    "participant": instance.email or instance.username,
+                    "target_user_id": instance.pk,
+                    "target_username": instance.username,
+                    "target_name": target_name,
+                },
+            )
 
         return super().retrieve(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        serializer.save()
+        if serializer.instance.pk == self.request.user.pk:
+            log_participant_action(
+                self.request, "update", "profile", serializer.instance.pk,
+                resource_repr=f"{serializer.instance.username} ({serializer.instance.email or serializer.instance.get_full_name()})",
+                changes={"fields": sorted(serializer.validated_data.keys())},
+                metadata={"event_type": "profile_edited"},
+            )
 
 
 # New API endpoint view to read logs belonging to current user
@@ -116,6 +161,15 @@ class CurrentUserView(generics.RetrieveUpdateAPIView):
 
     def get_object(self):
         return self.request.user
+
+    def perform_update(self, serializer):
+        serializer.save()
+        log_participant_action(
+            self.request, "update", "profile", self.request.user.pk,
+            resource_repr=f"{self.request.user.username} ({self.request.user.email or self.request.user.get_full_name()})",
+            changes={"fields": sorted(serializer.validated_data.keys())},
+            metadata={"event_type": "profile_edited"},
+        )
 
 
 class UserLoginView(generics.GenericAPIView):
@@ -284,10 +338,14 @@ class AdminPendingUserSerializer(serializers.ModelSerializer):
     id_proofs = serializers.SerializerMethodField()
     profile_photos = serializers.SerializerMethodField()
     full_name = serializers.SerializerMethodField()
+    created_at = serializers.DateTimeField(source="date_joined", read_only=True)
 
     class Meta:
         model = CustomUser
-        fields = ["id", "email", "full_name", "gender", "id_proofs", "profile_photos"]
+        fields = [
+            "id", "username", "email", "full_name", "gender", "created_at",
+            "id_proofs", "profile_photos",
+        ]
 
     def get_full_name(self, obj):
         f_name = getattr(obj, "first_name", "") or ""
@@ -299,7 +357,9 @@ class AdminPendingUserSerializer(serializers.ModelSerializer):
         return [proof.image_url for proof in obj.id_proofs.all()]
 
     def get_profile_photos(self, obj):
-        return [photo.image_url for photo in obj.photos.all()]
+        return list(
+            obj.photos.filter(moderation_status="pending").values_list("image_url", flat=True)
+        )
 
 
 # View 1: List all pending users
@@ -322,16 +382,50 @@ class AdminVerifyUserView(APIView):
         try:
             user = CustomUser.objects.get(id=user_id)
             action = request.data.get("action")  # 'approve' or 'reject'
+            if user.is_verified:
+                return Response(
+                    {"error": "Profile is already approved. Review new photos in photo moderation."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
             if action == "approve":
                 # 1. Get the list of photo URLs the admin kept ticked
                 approved_photos = request.data.get("approved_photos", [])
+                if (
+                    not isinstance(approved_photos, list)
+                    or not approved_photos
+                    or not all(isinstance(url, str) for url in approved_photos)
+                ):
+                    return Response(
+                        {"error": "Select at least one photo to approve."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                pending_photo_urls = set(
+                    user.photos.filter(moderation_status="pending").values_list(
+                        "image_url", flat=True
+                    )
+                )
+                if not set(approved_photos).issubset(pending_photo_urls):
+                    return Response(
+                        {"error": "Selected photos must be pending photos on this profile."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
                 # 2. Delete any UserPhoto where the URL is NOT in the approved list
-                user.photos.exclude(image_url__in=approved_photos).delete()
+                user.photos.filter(moderation_status="pending").exclude(
+                    image_url__in=approved_photos
+                ).delete()
+
+                for photo in user.photos.filter(
+                    moderation_status="pending",
+                    image_url__in=approved_photos,
+                ):
+                    photo.moderation_status = "approved"
+                    photo.save(update_fields=["moderation_status"])
 
                 # 3. Safety Check: If they deleted the main profile pic, assign a new one
-                remaining_photos = user.photos.all()
+                remaining_photos = user.photos.filter(moderation_status="approved")
                 if (
                     remaining_photos.exists()
                     and not remaining_photos.filter(is_profile_pic=True).exists()
@@ -340,16 +434,16 @@ class AdminVerifyUserView(APIView):
                     first_photo.is_profile_pic = True
                     first_photo.save()
 
-                # 4. Verify the user, set 1-year visibility, and delete the ID proofs
+                # 4. Verify the user for a fresh 180-day visibility period.
                 user.is_verified = True
-                if not user.visibility_expires_at:
-                    user.visibility_expires_at = timezone.now() + timedelta(days=365)
+                user.visibility_expires_at = timezone.now() + timedelta(days=180)
+                user.renewal_pending = False
                 user.save()
                 user.id_proofs.all().delete()
                 log_admin_action(request, 'update', 'verification', user.pk,
                                  resource_repr=f'{user.username} ({user.email})',
                                  changes={'verification': 'approved'},
-                                 metadata={'participant': user.email})
+                                 metadata={'participant': user.email, 'event_type': 'profile_approved'})
                 return Response(
                     {"message": "User approved and photos filtered successfully."}
                 )
@@ -360,7 +454,7 @@ class AdminVerifyUserView(APIView):
                 log_admin_action(request, 'update', 'verification', user.pk,
                                  resource_repr=f'{user.username} ({user.email})',
                                  changes={'verification': 'rejected'},
-                                 metadata={'participant': user.email})
+                                 metadata={'participant': user.email, 'event_type': 'profile_rejected'})
                 return Response({"message": "User rejected. They must re-upload."})
 
         except CustomUser.DoesNotExist:
@@ -399,16 +493,20 @@ class ManagePhotosView(APIView):
                 photo.delete()
                 # If they deleted their main profile picture, automatically assign the next available one
                 if was_main:
-                    next_photo = user.photos.first()
+                    next_photo = user.photos.filter(moderation_status="approved").first()
                     if next_photo:
                         next_photo.is_profile_pic = True
                         next_photo.save()
             return Response({"message": "Photo deleted."})
 
         elif action == "set-profile":
-            # Set all photos to False, then set the selected one to True
+            if not user.photos.filter(image_url=url, moderation_status="approved").exists():
+                return Response(
+                    {"error": "Only approved photos can be set as the profile picture."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             user.photos.update(is_profile_pic=False)
-            user.photos.filter(image_url=url).update(is_profile_pic=True)
+            user.photos.filter(image_url=url, moderation_status="approved").update(is_profile_pic=True)
             return Response({"message": "Profile picture updated."})
 
         return Response(
@@ -435,7 +533,18 @@ class AdminUserManagementView(APIView):
                 user, data=request.data, partial=True, context={"request": request}
             )
             if serializer.is_valid():
+                was_hidden = user.is_hidden
                 serializer.save()
+                if user.is_hidden != was_hidden:
+                    log_admin_action(
+                        request, "update", "profile", user.pk,
+                        resource_repr=f"{user.username} ({user.email})",
+                        changes={"visible": {"from": not was_hidden, "to": not user.is_hidden}},
+                        metadata={
+                            "participant": user.email or user.username,
+                            "event_type": "profile_visibility_changed",
+                        },
+                    )
                 return Response(serializer.data)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         except CustomUser.DoesNotExist:
@@ -482,7 +591,7 @@ class AdminManageUserPhotosView(APIView):
                     was_profile_pic = photo.is_profile_pic
                     photo.delete()
                     if was_profile_pic:
-                        next_photo = user.photos.first()
+                        next_photo = user.photos.filter(moderation_status="approved").first()
                         if next_photo:
                             next_photo.is_profile_pic = True
                             next_photo.save(update_fields=["is_profile_pic"])
@@ -510,15 +619,20 @@ class AdminManageUserPhotosView(APIView):
                     was_main = photo.is_profile_pic
                     photo.delete()
                     if was_main:
-                        next_photo = user.photos.first()
+                        next_photo = user.photos.filter(moderation_status="approved").first()
                         if next_photo:
                             next_photo.is_profile_pic = True
                             next_photo.save()
                 return Response({"message": "Photo deleted by admin."})
 
             elif action == "set-profile":
+                if not user.photos.filter(image_url=url, moderation_status="approved").exists():
+                    return Response(
+                        {"error": "Only approved photos can be set as the profile picture."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 user.photos.update(is_profile_pic=False)
-                user.photos.filter(image_url=url).update(is_profile_pic=True)
+                user.photos.filter(image_url=url, moderation_status="approved").update(is_profile_pic=True)
                 return Response({"message": "Profile picture updated by admin."})
 
         except CustomUser.DoesNotExist:
@@ -538,6 +652,22 @@ class ViewContactDetailsAPI(APIView):
         if viewer.id == user_id:
             user = CustomUser.objects.get(id=user_id)
             return Response(UserContactDetailsSerializer(user).data)
+
+        try:
+            target = CustomUser.objects.get(id=user_id)
+        except CustomUser.DoesNotExist:
+            return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if (
+            not (viewer.is_admin_user or viewer.is_staff or viewer.is_superuser)
+            and (
+                not target.is_verified
+                or target.is_hidden
+                or not target.visibility_expires_at
+                or target.visibility_expires_at < timezone.now()
+            )
+        ):
+            return Response({"error": "Profile is not currently visible."}, status=status.HTTP_404_NOT_FOUND)
 
         # 2. Check if they have already viewed this specific profile today (don't charge twice)
         already_viewed = ContactViewLog.objects.filter(
@@ -578,9 +708,7 @@ class UserList(generics.ListCreateAPIView):
         now = timezone.now()
         queryset = CustomUser.objects.filter(
             is_verified=True, is_hidden=False, is_superuser=False
-        ).filter(
-            Q(visibility_expires_at__isnull=True) | Q(visibility_expires_at__gte=now)
-        )
+        ).filter(visibility_expires_at__gte=now)
         user = self.request.user
 
         if user.is_authenticated:
@@ -608,6 +736,19 @@ class UserList(generics.ListCreateAPIView):
 
         return queryset
 
+    def perform_create(self, serializer):
+        user = serializer.save()
+        log_participant_action(
+            self.request, "create", "profile", user.pk,
+            resource_repr=f"{user.username} ({user.email or user.get_full_name()})",
+            metadata={
+                "event_type": "profile_registered",
+                "participant": user.email or user.username,
+                "actor_username": user.username,
+                "actor_email": user.email,
+            },
+        )
+
 
 class ToggleShortlistAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
@@ -616,14 +757,51 @@ class ToggleShortlistAPIView(APIView):
         target_user = generics.get_object_or_404(CustomUser, id=user_id)
         if target_user == request.user:
             return Response({"error": "Cannot shortlist yourself."}, status=status.HTTP_400_BAD_REQUEST)
+        if (
+            not (request.user.is_admin_user or request.user.is_staff or request.user.is_superuser)
+            and (
+                not target_user.is_verified
+                or target_user.is_hidden
+                or not target_user.visibility_expires_at
+                or target_user.visibility_expires_at < timezone.now()
+            )
+        ):
+            raise Http404("Profile is not currently visible.")
 
         shortlist, created = Shortlist.objects.get_or_create(user=request.user, shortlisted_user=target_user)
-        
+        target_name = target_user.get_full_name() or target_user.username
         if not created:
-            # If it already existed, toggle it off (delete)
             shortlist.delete()
+            log_participant_action(
+                request,
+                "delete",
+                "profile",
+                target_user.pk,
+                resource_repr=f"{target_name} ({target_user.username})",
+                metadata={
+                    "event_type": "profile_unshortlisted",
+                    "participant": target_name,
+                    "target_user_id": target_user.pk,
+                    "target_username": target_user.username,
+                    "target_name": target_name,
+                },
+            )
             return Response({"status": "removed"})
-            
+
+        log_participant_action(
+            request,
+            "create",
+            "profile",
+            target_user.pk,
+            resource_repr=f"{target_name} ({target_user.username})",
+            metadata={
+                "event_type": "profile_shortlisted",
+                "participant": target_name,
+                "target_user_id": target_user.pk,
+                "target_username": target_user.username,
+                "target_name": target_name,
+            },
+        )
         return Response({"status": "added"})
 
 
@@ -634,7 +812,12 @@ class ShortlistedUsersAPIView(generics.ListAPIView):
     def get_queryset(self):
         # Find all profiles the current user has shortlisted
         shortlisted_ids = Shortlist.objects.filter(user=self.request.user).values_list('shortlisted_user_id', flat=True)
-        return CustomUser.objects.filter(id__in=shortlisted_ids)
+        return CustomUser.objects.filter(
+            id__in=shortlisted_ids,
+            is_verified=True,
+            is_hidden=False,
+            visibility_expires_at__gte=timezone.now(),
+        )
 
 class AdminRenewalPendingView(generics.ListAPIView):
     """
@@ -662,7 +845,7 @@ class AdminRenewalPendingView(generics.ListAPIView):
 class AdminRenewUserView(APIView):
     """
     Admin endpoint to renew a specific user's visibility.
-    POST with {"days": 365} or just {} for default 1 year.
+    POST with {"days": 180} or just {} for the default 180-day renewal.
     """
     permission_classes = [IsAdminUserPerm]
 
@@ -675,7 +858,7 @@ class AdminRenewUserView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        days = request.data.get("days", 365)
+        days = request.data.get("days", 180)
         try:
             days = int(days)
             if days <= 0:
@@ -690,7 +873,7 @@ class AdminRenewUserView(APIView):
         log_admin_action(request, 'update', 'renewal', user.pk,
                          resource_repr=f'{user.username} ({user.email})',
                          changes={'renewed_days': days, 'new_expiry': new_expiry.isoformat()},
-                         metadata={'participant': user.email})
+                         metadata={'participant': user.email or user.username, 'event_type': 'profile_renewed'})
         return Response({
             "message": f"Visibility renewed for {days} days.",
             "new_expiry": new_expiry.isoformat(),
@@ -704,7 +887,7 @@ class AdminCreateUserView(APIView):
     """
     Admin endpoint to create a new user profile (male or female).
     Admin-created profiles are auto-verified and skip the approval workflow,
-    and get a 1-year visibility window (handled in CustomUser.save()).
+    and get a 180-day visibility window (handled in CustomUser.save()).
     """
     permission_classes = [IsAdminUserPerm]
 
@@ -772,6 +955,14 @@ class AdminCreateUserView(APIView):
         )
         user.set_password(password)
         user.save()
+        log_admin_action(
+            request, "create", "profile", user.pk,
+            resource_repr=f"{user.username} ({user.email or user.get_full_name()})",
+            metadata={
+                "participant": user.email or user.username,
+                "event_type": "profile_registered",
+            },
+        )
 
         return Response(
             UserSerializer(user).data,
@@ -1748,6 +1939,8 @@ class AdminAuthLogoutView(APIView):
 class AdminAuditLogSerializer(serializers.ModelSerializer):
     admin_user_name = serializers.SerializerMethodField()
     actor_label = serializers.SerializerMethodField()
+    actor_display_name = serializers.SerializerMethodField()
+    target_label = serializers.SerializerMethodField()
 
     class Meta:
         model = AdminAuditLog
@@ -1762,7 +1955,47 @@ class AdminAuditLogSerializer(serializers.ModelSerializer):
     def get_actor_label(self, obj):
         if obj.admin_user_id and obj.admin_user and obj.admin_user.user:
             return 'Admin'
-        return 'Participant'
+        return {
+            'admin': 'Admin',
+            'participant': 'Participant',
+        }.get(obj.metadata.get('actor_type'), 'System')
+
+    def get_actor_display_name(self, obj):
+        username = obj.metadata.get("actor_username")
+        name = obj.metadata.get("actor_name")
+        if not name and username:
+            actor = CustomUser.objects.filter(username=username).only(
+                "first_name", "last_name", "username"
+            ).first()
+            if actor:
+                name = actor.get_full_name()
+        if obj.admin_user_id and obj.admin_user and obj.admin_user.user:
+            actor = obj.admin_user.user
+            username = actor.username
+            name = actor.get_full_name() or name
+        if name and username and name != username:
+            return f"{name} ({username})"
+        return name or username or ""
+
+    def get_target_label(self, obj):
+        target_name = obj.metadata.get("target_name")
+        target_username = obj.metadata.get("target_username")
+        if not target_name or not target_username:
+            target_id = obj.metadata.get("target_user_id") or obj.resource_id
+            if obj.resource_type in {"profile", "shortlist"} and str(target_id).isdigit():
+                target = CustomUser.objects.filter(pk=target_id).only(
+                    "first_name", "last_name", "username"
+                ).first()
+                if target:
+                    target_name = target_name or target.get_full_name()
+                    target_username = target_username or target.username
+        if target_name and target_username and target_name != target_username:
+            return f"{target_name} ({target_username})"
+        if target_name:
+            return target_name
+        if target_username:
+            return target_username
+        return ""
 
 
 class AdminAuditLogListView(generics.ListAPIView):
@@ -1772,6 +2005,32 @@ class AdminAuditLogListView(generics.ListAPIView):
     
     def get_queryset(self):
         queryset = super().get_queryset()
+        scope = self.request.query_params.get("scope", "milestones")
+        event_type = self.request.query_params.get("event_type")
+        milestone_events = [
+            "profile_registered",
+            "profile_view",
+            "profile_edited",
+            "profile_approved",
+            "profile_rejected",
+            "profile_visibility_changed",
+            "profile_renewed",
+            "profile_shortlisted",
+            "profile_unshortlisted",
+        ]
+        if scope != "all":
+            queryset = queryset.filter(
+                Q(metadata__event_type__in=milestone_events)
+                | Q(resource_type="shortlist", metadata__event_type__isnull=True)
+            )
+        if event_type and scope != "all":
+            if event_type == "legacy_shortlist":
+                queryset = queryset.filter(
+                    resource_type="shortlist",
+                    metadata__event_type__isnull=True,
+                )
+            else:
+                queryset = queryset.filter(metadata__event_type=event_type)
         action = self.request.query_params.get('action')
         resource_type = self.request.query_params.get('resource_type')
         admin_user = self.request.query_params.get('admin_user')
@@ -1811,8 +2070,18 @@ class AdminPhotosPendingView(APIView):
     permission_classes = [IsAdminUserPerm]
 
     def get(self, request):
-        from .models import UserPhoto
-        photos = UserPhoto.objects.filter(moderation_status='pending')
+        photo_status = request.query_params.get("status", "pending")
+        allowed_statuses = {choice[0] for choice in UserPhoto.MODERATION_STATUS_CHOICES}
+        if photo_status not in allowed_statuses:
+            return Response(
+                {"error": "Invalid status filter."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        photos = UserPhoto.objects.select_related("user").filter(
+            moderation_status=photo_status,
+            user__is_verified=True,
+        )
         from .serializers import UserPhotoSerializer
         serializer = UserPhotoSerializer(photos, many=True)
         return Response(serializer.data)
@@ -1827,9 +2096,15 @@ class AdminPhotoModerateView(APIView):
     def post(self, request, pk):
         from .models import UserPhoto
         try:
-            photo = UserPhoto.objects.get(pk=pk)
+            photo = UserPhoto.objects.select_related("user").get(pk=pk)
         except UserPhoto.DoesNotExist:
             return Response({"error": "Photo not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if not photo.user.is_verified:
+            return Response(
+                {"error": "Unverified profile photos must be reviewed with the profile."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         action = request.data.get('action')
         if action == 'approve':
@@ -1950,7 +2225,10 @@ class CommunityListView(APIView):
         # Get distinct castes from verified users
         communities = CustomUser.objects.filter(
             is_verified=True,
-            is_hidden=False
+            is_hidden=False,
+            is_superuser=False,
+            is_admin_user=False,
+            visibility_expires_at__gte=timezone.now(),
         ).exclude(
             cast__isnull=True
         ).exclude(
@@ -1965,7 +2243,10 @@ class CommunityListView(APIView):
             count = CustomUser.objects.filter(
                 cast=community,
                 is_verified=True,
-                is_hidden=False
+                is_hidden=False,
+                is_superuser=False,
+                is_admin_user=False,
+                visibility_expires_at__gte=timezone.now(),
             ).count()
             community_data.append({
                 'name': community,
@@ -1982,20 +2263,16 @@ class StatsView(APIView):
     permission_classes = [permissions.AllowAny]
     
     def get(self, request):
-        total_profiles = CustomUser.objects.filter(
+        visible_profiles = CustomUser.objects.filter(
             is_verified=True,
             is_hidden=False,
             is_superuser=False,
-            is_admin_user=False
-        ).count()
-        male_profiles = CustomUser.objects.filter(
-            is_verified=True, is_hidden=False, is_superuser=False,
-            is_admin_user=False, gender="male"
-        ).count()
-        female_profiles = CustomUser.objects.filter(
-            is_verified=True, is_hidden=False, is_superuser=False,
-            is_admin_user=False, gender="female"
-        ).count()
+            is_admin_user=False,
+            visibility_expires_at__gte=timezone.now(),
+        )
+        total_profiles = visible_profiles.count()
+        male_profiles = visible_profiles.filter(gender="male").count()
+        female_profiles = visible_profiles.filter(gender="female").count()
 
         return Response({
             'total_profiles': total_profiles,

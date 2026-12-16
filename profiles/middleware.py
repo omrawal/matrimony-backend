@@ -11,7 +11,6 @@ PARTICIPANT_RULES = [
     ('POST', '/login/', 'login', 'auth'),
     ('POST', '/logout/', 'logout', 'auth'),
     ('POST', '/complete-onboarding/', 'update', 'user'),
-    ('POST', '/shortlist/', 'create', 'shortlist'),
     ('GET', '/contact/', 'view', 'contact'),
 ]
 
@@ -100,6 +99,8 @@ class AuditLogMiddleware:
                     resource_repr=f'{resource_type} {resource_id}'.strip(),
                     metadata={'method': method, 'path': path,
                               'status': response.status_code,
+                              **({'event_type': 'profile_edited'}
+                                 if fragment == '/complete-onboarding/' else {}),
                               'actor_type': 'participant'},
                 )
                 return

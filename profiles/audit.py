@@ -42,8 +42,12 @@ def log_admin_action(request, action, resource_type, resource_id='',
         meta = dict(metadata or {})
         if user is not None and getattr(user, 'is_authenticated', False):
             meta.setdefault('actor_username', user.username)
+            meta.setdefault('actor_name', user.get_full_name() or user.username)
             meta.setdefault('actor_email', user.email)
-            meta.setdefault('actor_type', 'admin' if profile else 'participant')
+            meta.setdefault(
+                'actor_type',
+                'admin' if profile or user.is_staff or user.is_superuser else 'participant',
+            )
         AdminAuditLog.objects.create(
             admin_user=profile,
             action=action,
@@ -62,5 +66,13 @@ def log_admin_action(request, action, resource_type, resource_id='',
 def log_participant_action(request, action, resource_type, resource_id='',
                            resource_repr='', changes=None, metadata=None):
     """Record participant (member) activity; admin_user stays null, actor in metadata."""
+    meta = dict(metadata or {})
+    user = getattr(request, 'user', None)
+    is_admin = (
+        user is not None
+        and getattr(user, 'is_authenticated', False)
+        and (_admin_profile(user) or user.is_staff or user.is_superuser)
+    )
+    meta.setdefault('actor_type', 'admin' if is_admin else 'participant')
     log_admin_action(request, action, resource_type, resource_id,
-                     resource_repr, changes, metadata)
+                     resource_repr, changes, meta)

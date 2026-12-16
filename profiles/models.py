@@ -141,6 +141,9 @@ class CustomUser(AbstractUser):
             super().save(*args, **kwargs)
             return
 
+        if is_new_user and not self.visibility_expires_at:
+            self.visibility_expires_at = timezone.now() + timedelta(days=180)
+
         if is_new_user and not self.username:
             self.username = "TEMP_USER"
 
@@ -155,6 +158,13 @@ class CustomUser(AbstractUser):
         if is_new_user and not self.is_superuser:
             self.username = f"BSS{self.pk:04d}"
             super().save(update_fields=["username"])
+
+    def renew_visibility(self, days=180):
+        expiry_base = max(self.visibility_expires_at or timezone.now(), timezone.now())
+        self.visibility_expires_at = expiry_base + timedelta(days=days)
+        self.renewal_pending = False
+        self.save(update_fields=["visibility_expires_at", "renewal_pending"])
+        return self.visibility_expires_at
 
     def __str__(self):
         f_name = self.first_name or ""

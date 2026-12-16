@@ -5,6 +5,7 @@ from django.http import HttpResponse
 from datetime import timedelta
 
 from .models import CustomUser, UserPhoto, IDProof
+from .audit import log_admin_action
 
 
 class UserPhotoInline(admin.TabularInline):
@@ -138,13 +139,31 @@ class CustomUserAdmin(UserAdmin):
     @admin.action(description="Renew visibility by 1 year for selected users")
     def renew_visibility_1yr(self, request, queryset):
         for user in queryset:
-            user.renew_visibility(days=365)
+            expiry = user.renew_visibility(days=365)
+            log_admin_action(
+                request, "update", "renewal", user.pk,
+                resource_repr=f"{user.username} ({user.email or user.username})",
+                changes={"renewed_days": 365, "new_expiry": expiry.isoformat()},
+                metadata={
+                    "participant": user.email or user.username,
+                    "event_type": "profile_renewed",
+                },
+            )
         self.message_user(request, f"Visibility renewed for {queryset.count()} user(s).")
 
     @admin.action(description="Renew visibility by 6 months for selected users")
     def renew_visibility_6mo(self, request, queryset):
         for user in queryset:
-            user.renew_visibility(days=180)
+            expiry = user.renew_visibility(days=180)
+            log_admin_action(
+                request, "update", "renewal", user.pk,
+                resource_repr=f"{user.username} ({user.email or user.username})",
+                changes={"renewed_days": 180, "new_expiry": expiry.isoformat()},
+                metadata={
+                    "participant": user.email or user.username,
+                    "event_type": "profile_renewed",
+                },
+            )
         self.message_user(request, f"Visibility renewed for {queryset.count()} user(s).")
 
     @admin.action(description="Flag selected users as renewal pending")
@@ -161,20 +180,55 @@ class CustomUserAdmin(UserAdmin):
     def approve_users(self, request, queryset):
         for user in queryset:
             user.is_verified = True
-            if not user.visibility_expires_at:
-                user.visibility_expires_at = timezone.now() + timedelta(days=365)
+            user.visibility_expires_at = timezone.now() + timedelta(days=180)
+            user.renewal_pending = False
             user.save()
+            log_admin_action(
+                request, "update", "verification", user.pk,
+                resource_repr=f"{user.username} ({user.email or user.username})",
+                changes={"verification": "approved"},
+                metadata={
+                    "participant": user.email or user.username,
+                    "event_type": "profile_approved",
+                },
+            )
         self.message_user(request, f"{queryset.count()} user(s) approved.")
 
     @admin.action(description="Hide selected users from search")
     def hide_users(self, request, queryset):
-        updated = queryset.update(is_hidden=True)
-        self.message_user(request, f"{updated} user(s) hidden.")
+        users = list(queryset)
+        for user in users:
+            if not user.is_hidden:
+                user.is_hidden = True
+                user.save(update_fields=["is_hidden"])
+                log_admin_action(
+                    request, "update", "profile", user.pk,
+                    resource_repr=f"{user.username} ({user.email or user.username})",
+                    changes={"visible": {"from": True, "to": False}},
+                    metadata={
+                        "participant": user.email or user.username,
+                        "event_type": "profile_visibility_changed",
+                    },
+                )
+        self.message_user(request, f"{len(users)} user(s) hidden.")
 
     @admin.action(description="Unhide selected users")
     def unhide_users(self, request, queryset):
-        updated = queryset.update(is_hidden=False)
-        self.message_user(request, f"{updated} user(s) unhidden.")
+        users = list(queryset)
+        for user in users:
+            if user.is_hidden:
+                user.is_hidden = False
+                user.save(update_fields=["is_hidden"])
+                log_admin_action(
+                    request, "update", "profile", user.pk,
+                    resource_repr=f"{user.username} ({user.email or user.username})",
+                    changes={"visible": {"from": False, "to": True}},
+                    metadata={
+                        "participant": user.email or user.username,
+                        "event_type": "profile_visibility_changed",
+                    },
+                )
+        self.message_user(request, f"{len(users)} user(s) unhidden.")
 
     @admin.action(description="Download PDF summary of selected users")
     def export_pdf(self, request, queryset):

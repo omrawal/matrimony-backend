@@ -53,6 +53,7 @@ class UserSerializer(serializers.ModelSerializer):
     # Custom read-only field computed at runtime
     full_name = serializers.SerializerMethodField()
     album = serializers.SerializerMethodField()
+    pending_photos = serializers.SerializerMethodField()
 
     # photos_data = serializers.ListField(
     #     child=serializers.DictField(), write_only=True, required=False
@@ -114,13 +115,25 @@ class UserSerializer(serializers.ModelSerializer):
             "is_admin_user",
             "must_change_password",
             "album",
+            "pending_photos",
             "id_proofs",
             "is_hidden",
             "is_shortlisted",  # Added here
+            "mother_contact",
+            "father_contact",
+            "address",
+            "visibility_expires_at",
+            "renewal_pending",
         ]
         extra_kwargs = {
             "password": {"write_only": True, "required": False},
             "username": {"read_only": True},
+            "is_staff": {"read_only": True},
+            "is_admin_user": {"read_only": True},
+            "is_verified": {"read_only": True},
+            "must_change_password": {"read_only": True},
+            "visibility_expires_at": {"read_only": True},
+            "renewal_pending": {"read_only": True},
         }
 
     def validate_email(self, value):
@@ -164,7 +177,13 @@ class UserSerializer(serializers.ModelSerializer):
         return instance
 
     def get_profile_picture(self, obj):
-        photo = obj.photos.filter(is_profile_pic=True).first()
+        photos = obj.photos.filter(is_profile_pic=True)
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated or (
+            request.user.id != obj.id and not request.user.is_admin_user
+        ):
+            photos = photos.filter(moderation_status="approved")
+        photo = photos.first()
         return photo.image_url if photo else None
 
     def get_verification_status(self, obj):
@@ -190,7 +209,37 @@ class UserSerializer(serializers.ModelSerializer):
         return []
 
     def get_album(self, obj):
-        return [photo.image_url for photo in obj.photos.all()]
+        photos = obj.photos.all()
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated or (
+            request.user.id != obj.id and not request.user.is_admin_user
+        ):
+            photos = photos.filter(moderation_status="approved")
+        return [photo.image_url for photo in photos]
+
+    def get_pending_photos(self, obj):
+        request = self.context.get("request")
+        if request and request.user.is_authenticated and (
+            request.user.id == obj.id or request.user.is_admin_user
+        ):
+            return list(
+                obj.photos.filter(moderation_status="pending").values_list("image_url", flat=True)
+            )
+        return []
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        can_view_private_details = (
+            user
+            and user.is_authenticated
+            and (user.is_admin_user or user.id == instance.id)
+        )
+        if not can_view_private_details:
+            for field in ("address", "mother_contact", "father_contact"):
+                data.pop(field, None)
+        return data
 
     def get_age(self, obj):
         return obj.age
@@ -228,11 +277,16 @@ class UserContactDetailsSerializer(serializers.ModelSerializer):
 
 
 class UserPhotoSerializer(serializers.ModelSerializer):
+    user_full_name = serializers.SerializerMethodField()
+    user_email = serializers.EmailField(source="user.email", read_only=True)
+
     class Meta:
         model = UserPhoto
         fields = [
             "id",
             "user",
+            "user_full_name",
+            "user_email",
             "image_url",
             "public_id",
             "is_profile_pic",
@@ -240,6 +294,9 @@ class UserPhotoSerializer(serializers.ModelSerializer):
             "uploaded_at",
         ]
         read_only_fields = ["id", "user", "uploaded_at"]
+
+    def get_user_full_name(self, obj):
+        return obj.user.get_full_name() or obj.user.username
 
 
 class ReportSerializer(serializers.ModelSerializer):
