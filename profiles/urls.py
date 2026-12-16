@@ -41,6 +41,7 @@ from .views import (
     AdminUserAuditLogsView,
     AdminCreateStaffUserView,
     AdminResetUserPasswordView,
+    AdminAnalyticsView,
     UserChangePasswordView,
     AdminAuthLoginView,
     AdminAuthMeView,
@@ -119,6 +120,7 @@ urlpatterns = [
     path("admin/auth/change-password/", AdminAuthChangePasswordView.as_view()),
     path("admin/auth/logout/", AdminAuthLogoutView.as_view()),
     path("admin/audit-logs/", AdminAuditLogListView.as_view()),
+    path("admin/analytics/", AdminAnalyticsView.as_view()),
     # Staff management endpoints
     path("admin/staff/", AdminStaffUserListView.as_view()),
     path("admin/staff/<int:pk>/", AdminStaffUserDetailView.as_view()),

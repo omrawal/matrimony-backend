@@ -10,7 +10,16 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APIClient
 
 from matrimony.settings import database_config_from_url, resolve_media_environment
-from .models import AdminAuditLog, AdminGroup, AdminUser, CustomUser, IDProof, UserPhoto
+from .models import (
+    AdminAuditLog,
+    AdminGroup,
+    AdminUser,
+    CustomUser,
+    IDProof,
+    ProfileViewLog,
+    Shortlist,
+    UserPhoto,
+)
 from .id_proofs import cloudinary_public_id
 from .media_storage import private_id_proof_storage
 from .views import AdminAuditLogListView, AdminAuditLogSerializer
@@ -321,6 +330,41 @@ class ProfileWorkflowTests(TestCase):
             date_of_birth=date(1994, 1, 1),
         )
 
+    def test_admin_analytics_returns_live_profile_and_engagement_counts(self):
+        admin = CustomUser.objects.create_user(
+            username="analytics-admin",
+            password="password123",
+            is_admin_user=True,
+        )
+        AdminUser.objects.create(user=admin, employee_id="ANALYTICS-1")
+
+        self.owner.visibility_expires_at = timezone.now() + timedelta(days=5)
+        self.owner.cast = "Brahmin"
+        self.owner.save(update_fields=["visibility_expires_at", "cast"])
+        UserPhoto.objects.create(
+            user=self.owner,
+            image_url="https://example.com/pending.jpg",
+            public_id="pending-photo",
+            moderation_status="pending",
+        )
+        Shortlist.objects.create(user=self.viewer, shortlisted_user=self.owner)
+        ProfileViewLog.objects.create(visitor=self.viewer, host=self.owner)
+
+        self.client.force_authenticate(admin)
+        response = self.client.get("/api/admin/analytics/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["total_profiles"], 2)
+        self.assertEqual(response.data["verified_profiles"], 1)
+        self.assertEqual(response.data["visible_profiles"], 1)
+        self.assertEqual(response.data["pending_verifications"], 1)
+        self.assertEqual(response.data["pending_photos"], 1)
+        self.assertEqual(response.data["renewals_due"], 1)
+        self.assertEqual(response.data["active_shortlists"], 1)
+        self.assertEqual(response.data["unique_profile_visitors"], 1)
+        self.assertEqual(response.data["community_distribution"][0]["community"], "Brahmin")
+        self.assertEqual(len(response.data["user_growth"]), 12)
+
     def test_registration_sets_180_day_visibility_and_records_milestone(self):
         response = self.client.post(
             "/api/users/",
@@ -429,6 +473,53 @@ class ProfileWorkflowTests(TestCase):
                 resource_id=str(self.viewer.pk),
                 metadata__event_type="profile_edited",
             ).exists()
+        )
+
+    def test_contact_views_are_logged_once_and_visible_in_admin_milestones(self):
+        self.owner.visibility_expires_at = timezone.now() + timedelta(days=30)
+        self.owner.save(update_fields=["visibility_expires_at"])
+
+        self.client.force_authenticate(self.viewer)
+        first_response = self.client.get(f"/api/users/{self.owner.pk}/contact/")
+        second_response = self.client.get(f"/api/users/{self.owner.pk}/contact/")
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
+        self.assertEqual(
+            AdminAuditLog.objects.filter(metadata__event_type="contact_view").count(),
+            1,
+        )
+
+        admin = CustomUser.objects.create_user(
+            username="contact-audit-admin",
+            password="password123",
+            is_admin_user=True,
+        )
+        admin_profile = AdminUser.objects.create(user=admin, employee_id="CONTACT-1")
+        audit_group = AdminGroup.objects.create(
+            name="Contact audit viewer",
+            permissions=["audit_logs.view"],
+        )
+        admin_profile.groups.add(audit_group)
+
+        self.client.force_authenticate(admin)
+        audit_response = self.client.get(
+            "/api/admin/audit-logs/?event_type=contact_view"
+        )
+
+        self.assertEqual(audit_response.status_code, 200)
+        logs = (
+            audit_response.data.get("results", [])
+            if isinstance(audit_response.data, dict)
+            else audit_response.data
+        )
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(
+            logs[0]["actor_display_name"],
+            f"Profile Viewer ({self.viewer.username})",
+        )
+        self.assertEqual(
+            logs[0]["target_label"],
+            f"Profile Owner ({self.owner.username})",
         )
 
     def test_shortlist_add_and_remove_are_profile_milestones(self):

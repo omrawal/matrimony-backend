@@ -18,7 +18,8 @@ from django.contrib.auth import authenticate, login, logout
 from django.conf import settings
 from django.core.files.storage import default_storage
 from django.utils import timezone
-from django.db.models import Q
+from django.db.models import Count, Q
+from django.db.models.functions import TruncMonth
 from django.db import transaction
 from django.http import Http404, HttpResponse, StreamingHttpResponse
 
@@ -1005,6 +1006,20 @@ class ViewContactDetailsAPI(APIView):
 
             # 4. Log the new view
             ContactViewLog.objects.create(viewer=viewer, viewed_user_id=user_id)
+            target_name = target.get_full_name() or target.username
+            log_participant_action(
+                request,
+                "view",
+                "contact",
+                target.pk,
+                resource_repr=f"{target_name} ({target.username})",
+                metadata={
+                    "event_type": "contact_view",
+                    "target_user_id": target.pk,
+                    "target_username": target.username,
+                    "target_name": target_name,
+                },
+            )
 
         # 5. Return the sensitive data
         try:
@@ -2299,7 +2314,7 @@ class AdminAuditLogSerializer(serializers.ModelSerializer):
         target_username = obj.metadata.get("target_username")
         if not target_name or not target_username:
             target_id = obj.metadata.get("target_user_id") or obj.resource_id
-            if obj.resource_type in {"profile", "shortlist"} and str(target_id).isdigit():
+            if obj.resource_type in {"profile", "contact", "shortlist"} and str(target_id).isdigit():
                 target = CustomUser.objects.filter(pk=target_id).only(
                     "first_name", "last_name", "username"
                 ).first()
@@ -2327,6 +2342,7 @@ class AdminAuditLogListView(generics.ListAPIView):
         milestone_events = [
             "profile_registered",
             "profile_view",
+            "contact_view",
             "profile_edited",
             "profile_approved",
             "profile_rejected",
@@ -2379,6 +2395,111 @@ class AdminAuditLogListView(generics.ListAPIView):
             )
 
         return queryset.order_by('-timestamp')
+
+
+class AdminAnalyticsView(APIView):
+    permission_classes = [IsAdminUserPerm]
+
+    def get(self, request):
+        now = timezone.now()
+        profiles = CustomUser.objects.filter(
+            is_admin_user=False,
+            is_staff=False,
+            is_superuser=False,
+        )
+        verified_profiles = profiles.filter(is_verified=True)
+        visible_profiles = verified_profiles.filter(
+            is_hidden=False,
+            visibility_expires_at__gte=now,
+        )
+
+        current_month = timezone.localdate().replace(day=1)
+        month_starts = []
+        year, month = current_month.year, current_month.month
+        for _ in range(12):
+            month_starts.append(date(year, month, 1))
+            month -= 1
+            if month == 0:
+                year -= 1
+                month = 12
+        month_starts.reverse()
+        growth_start = timezone.make_aware(
+            datetime.combine(month_starts[0], datetime.min.time())
+        )
+        growth_counts = {
+            row["month"].strftime("%Y-%m"): row["count"]
+            for row in profiles.filter(date_joined__gte=growth_start)
+            .annotate(month=TruncMonth("date_joined"))
+            .values("month")
+            .annotate(count=Count("pk"))
+        }
+        user_growth = [
+            {
+                "month": month_start.strftime("%b %Y"),
+                "count": growth_counts.get(month_start.strftime("%Y-%m"), 0),
+            }
+            for month_start in month_starts
+        ]
+
+        community_counts = list(
+            visible_profiles.exclude(cast__isnull=True)
+            .exclude(cast__exact="")
+            .values("cast")
+            .annotate(count=Count("pk"))
+            .order_by("-count", "cast")
+        )
+        community_total = sum(item["count"] for item in community_counts)
+        community_distribution = [
+            {
+                "community": item["cast"],
+                "count": item["count"],
+                "percentage": round(item["count"] * 100 / community_total)
+                if community_total
+                else 0,
+            }
+            for item in community_counts
+        ]
+
+        pending_photos = UserPhoto.objects.filter(
+            moderation_status="pending",
+            user__is_verified=True,
+            user__is_admin_user=False,
+            user__is_staff=False,
+            user__is_superuser=False,
+        ).count()
+        renewals_due = verified_profiles.filter(
+            Q(visibility_expires_at__lte=now + timedelta(days=7))
+            | Q(renewal_pending=True)
+        ).count()
+        active_shortlists = Shortlist.objects.filter(
+            user__is_admin_user=False,
+            user__is_staff=False,
+            user__is_superuser=False,
+            shortlisted_user__is_admin_user=False,
+            shortlisted_user__is_staff=False,
+            shortlisted_user__is_superuser=False,
+        ).count()
+
+        return Response({
+            "total_profiles": profiles.count(),
+            "verified_profiles": verified_profiles.count(),
+            "visible_profiles": visible_profiles.count(),
+            "new_this_week": profiles.filter(
+                date_joined__gte=now - timedelta(days=7)
+            ).count(),
+            "pending_verifications": profiles.filter(is_verified=False).count(),
+            "pending_photos": pending_photos,
+            "renewals_due": renewals_due,
+            "active_shortlists": active_shortlists,
+            "unique_profile_visitors": ProfileViewLog.objects.filter(
+                visitor__is_admin_user=False,
+                visitor__is_staff=False,
+                visitor__is_superuser=False,
+            ).count(),
+            "user_growth": user_growth,
+            "community_distribution": community_distribution,
+        })
+
 
 class AdminPhotosPendingView(APIView):
     """
