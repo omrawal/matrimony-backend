@@ -1,7 +1,18 @@
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
-from .models import CustomUser, ProfileViewLog, UserPhoto, Report, SystemSetting
+from django.urls import reverse
+from .models import CustomUser, IDProof, ProfileViewLog, UserPhoto, Report, SystemSetting
 from datetime import datetime
+
+
+def admin_id_proof_links(proofs):
+    return [
+        {
+            "id": proof.pk,
+            "url": reverse("admin-id-proof-image", kwargs={"proof_id": proof.pk}),
+        }
+        for proof in proofs
+    ]
 
 
 class IndianDateField(serializers.DateField):
@@ -202,10 +213,9 @@ class UserSerializer(serializers.ModelSerializer):
         return "unverified"
 
     def get_id_proofs(self, obj):
-        # Only return ID proofs for admin users
         request = self.context.get("request")
         if request and request.user and request.user.is_authenticated and request.user.is_admin_user:
-            return [proof.image_url for proof in obj.id_proofs.all()]
+            return admin_id_proof_links(obj.id_proofs.all())
         return []
 
     def get_album(self, obj):

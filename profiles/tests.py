@@ -1,10 +1,18 @@
 from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from django.core.files.storage import default_storage
 from django.utils import timezone
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APIClient
 
+from matrimony.settings import database_config_from_url, resolve_media_environment
 from .models import AdminAuditLog, AdminGroup, AdminUser, CustomUser, IDProof, UserPhoto
+from .id_proofs import cloudinary_public_id
+from .media_storage import private_id_proof_storage
 from .views import AdminAuditLogListView, AdminAuditLogSerializer
 
 
@@ -20,27 +28,133 @@ class IDProofPersistenceTests(TestCase):
             date_of_birth=date(1995, 1, 1),
         )
 
+    def test_database_urls_select_different_supported_engines(self):
+        sqlite = database_config_from_url("sqlite:///db/dev.sqlite3")
+        postgres = database_config_from_url(
+            "postgresql://test-user:p%40ss@db.example:5432/matrimony?sslmode=require"
+        )
+        mysql = database_config_from_url("mysql://test-user:pass@db.example:3306/matrimony")
+
+        self.assertEqual(sqlite["ENGINE"], "django.db.backends.sqlite3")
+        self.assertEqual(postgres["ENGINE"], "django.db.backends.postgresql")
+        self.assertEqual(postgres["PASSWORD"], "p@ss")
+        self.assertEqual(postgres["OPTIONS"], {"sslmode": "require"})
+        self.assertEqual(mysql["ENGINE"], "django.db.backends.mysql")
+
+    def test_media_environment_is_independent_from_database_environment(self):
+        self.assertEqual(resolve_media_environment("uat", "dev"), "uat")
+        self.assertEqual(resolve_media_environment(None, "dev"), "local")
+        self.assertEqual(resolve_media_environment(None, "uat"), "uat")
+
+    def test_cloudinary_public_id_parser_handles_transformations_and_versions(self):
+        image_url = (
+            "https://res.cloudinary.com/demo/image/upload/c_fill,w_300/"
+            "v1234567890/matrimony_profiles/id-card.jpg"
+        )
+
+        self.assertEqual(
+            cloudinary_public_id(image_url, "demo"),
+            "matrimony_profiles/id-card",
+        )
+
     def test_onboarding_saves_id_proofs_separately_from_profile_photos(self):
+        proof = IDProof.objects.create(
+            user=self.candidate,
+            public_id="matrimony_id_proofs/candidate-proof",
+        )
         self.client.force_authenticate(self.candidate)
 
         response = self.client.post(
             "/api/complete-onboarding/",
             {
-                "photos": ["https://example.com/profile.jpg"],
-                "id_proofs": ["https://example.com/id-proof.jpg"],
+                "photos": ["/media/profiles/profile.jpg"],
+                "id_proofs": [proof.pk],
             },
             format="json",
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            list(self.candidate.id_proofs.values_list("image_url", flat=True)),
-            ["https://example.com/id-proof.jpg"],
+            list(self.candidate.id_proofs.values_list("public_id", flat=True)),
+            ["matrimony_id_proofs/candidate-proof"],
         )
+        proof.refresh_from_db()
+        self.assertTrue(proof.is_submitted)
         self.assertEqual(
             list(self.candidate.photos.values_list("image_url", flat=True)),
-            ["https://example.com/profile.jpg"],
+            ["/media/profiles/profile.jpg"],
         )
+
+    @patch(
+        "cloudinary.uploader.upload",
+        return_value={"public_id": "matrimony_id_proofs/candidate-proof"},
+    )
+    @override_settings(MEDIA_STORAGE="cloudinary", CLOUDINARY_ID_PROOF_FOLDER="matrimony_uat/id_proofs")
+    def test_id_proof_upload_stores_private_asset_without_returning_public_url(self, upload):
+        self.client.force_authenticate(self.candidate)
+
+        response = self.client.post(
+            "/api/cloudinary-upload/",
+            {
+                "file": SimpleUploadedFile(
+                    "id-proof.jpg",
+                    b"image-bytes",
+                    content_type="image/jpeg",
+                ),
+                "purpose": "id_proof",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        upload.assert_called_once()
+        self.assertEqual(upload.call_args.kwargs["type"], "authenticated")
+        proof = IDProof.objects.get(user=self.candidate)
+        self.assertEqual(response.data, {"id_proof_id": proof.pk})
+        self.assertEqual(proof.public_id, "matrimony_id_proofs/candidate-proof")
+        self.assertEqual(proof.image_url, "")
+        self.assertFalse(proof.is_submitted)
+
+    def test_dev_uploads_use_local_public_and_private_storage(self):
+        with TemporaryDirectory() as media_root, TemporaryDirectory() as private_root:
+            with override_settings(
+                MEDIA_STORAGE="local",
+                MEDIA_ROOT=media_root,
+                PRIVATE_ID_PROOFS_ROOT=Path(private_root),
+            ):
+                self.client.force_authenticate(self.candidate)
+                proof_response = self.client.post(
+                    "/api/cloudinary-upload/",
+                    {
+                        "file": SimpleUploadedFile(
+                            "proof.png",
+                            b"private-image",
+                            content_type="image/png",
+                        ),
+                        "purpose": "id_proof",
+                    },
+                    format="multipart",
+                )
+                photo_response = self.client.post(
+                    "/api/cloudinary-upload/",
+                    {
+                        "file": SimpleUploadedFile(
+                            "profile.png",
+                            b"profile-image",
+                            content_type="image/png",
+                        ),
+                    },
+                    format="multipart",
+                )
+
+                proof = IDProof.objects.get(pk=proof_response.data["id_proof_id"])
+                self.assertEqual(proof_response.status_code, 201)
+                self.assertTrue(private_id_proof_storage().exists(proof.public_id))
+                self.assertFalse(default_storage.exists(proof.public_id))
+                self.assertTrue(photo_response.data["secure_url"].startswith(
+                    "http://testserver/media/profiles/"
+                ))
+                self.assertTrue(default_storage.exists(photo_response.data["public_id"]))
 
     def test_admin_user_list_includes_saved_id_proofs(self):
         admin = CustomUser.objects.create_user(
@@ -54,8 +168,9 @@ class IDProofPersistenceTests(TestCase):
         AdminUser.objects.create(user=admin, employee_id="TEST-ADMIN")
         self.candidate.is_verified = True
         self.candidate.save(update_fields=["is_verified"])
-        IDProof.objects.create(
-            user=self.candidate, image_url="https://example.com/id-proof.jpg"
+        proof = IDProof.objects.create(
+            user=self.candidate,
+            public_id="matrimony_id_proofs/candidate-proof",
         )
 
         self.client.force_authenticate(admin)
@@ -63,7 +178,84 @@ class IDProofPersistenceTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         candidate = next(user for user in response.data if user["id"] == self.candidate.id)
-        self.assertEqual(candidate["id_proofs"], ["https://example.com/id-proof.jpg"])
+        self.assertEqual(
+            candidate["id_proofs"],
+            [{"id": proof.pk, "url": f"/api/admin/id-proofs/{proof.pk}/image/"}],
+        )
+
+    @patch(
+        "profiles.views.cloudinary.utils.cloudinary_url",
+        return_value=("https://cloudinary.example/authenticated-image", {}),
+    )
+    @patch("profiles.views.requests.get")
+    @override_settings(MEDIA_STORAGE="cloudinary")
+    def test_private_id_proof_image_requires_admin_access(self, get_image, cloudinary_url):
+        proof = IDProof.objects.create(
+            user=self.candidate,
+            public_id="matrimony_id_proofs/candidate-proof",
+        )
+        image_response = Mock(
+            ok=True,
+            content=b"private-image",
+            headers={"Content-Type": "image/jpeg"},
+        )
+        get_image.return_value = image_response
+        image_path = f"/api/admin/id-proofs/{proof.pk}/image/"
+        admin = CustomUser.objects.create_user(
+            username="proof-admin",
+            password="password123",
+            email="proof-admin@example.com",
+            first_name="Proof",
+            last_name="Admin",
+            is_admin_user=True,
+        )
+        AdminUser.objects.create(user=admin, employee_id="PROOF-ADMIN")
+
+        self.client.force_authenticate(self.candidate)
+        denied = self.client.get(image_path)
+        self.assertEqual(denied.status_code, 403)
+        get_image.assert_not_called()
+
+        self.client.force_authenticate(admin)
+        allowed = self.client.get(image_path)
+
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.content, b"private-image")
+        self.assertEqual(allowed["Cache-Control"], "private, no-store")
+        cloudinary_url.assert_called_once_with(
+            proof.public_id,
+            resource_type="image",
+            type="authenticated",
+            secure=True,
+            sign_url=True,
+        )
+        get_image.assert_called_once_with(
+            "https://cloudinary.example/authenticated-image",
+            timeout=(3, 20),
+        )
+
+    def test_opposite_gender_profile_view_does_not_expose_id_proofs(self):
+        proof_url = "https://example.com/private-id-proof.jpg"
+        IDProof.objects.create(user=self.candidate, image_url=proof_url)
+        self.candidate.is_verified = True
+        self.candidate.visibility_expires_at = timezone.now() + timedelta(days=180)
+        self.candidate.save(update_fields=["is_verified", "visibility_expires_at"])
+        viewer = CustomUser.objects.create_user(
+            username="male-viewer",
+            password="password123",
+            email="male-viewer@example.com",
+            first_name="Male",
+            last_name="Viewer",
+            gender="male",
+            date_of_birth=date(1994, 1, 1),
+        )
+        self.client.force_authenticate(viewer)
+
+        response = self.client.get(f"/api/users/{self.candidate.pk}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id_proofs"], [])
+        self.assertNotIn(proof_url, response.data.values())
 
     def test_admin_can_move_misfiled_photo_to_private_id_proofs(self):
         admin = CustomUser.objects.create_user(
@@ -81,16 +273,28 @@ class IDProofPersistenceTests(TestCase):
         )
         self.client.force_authenticate(admin)
 
-        response = self.client.post(
-            f"/api/admin/manage-users/{self.candidate.id}/photos/move-to-id-proof/",
-            {"url": image_url},
-            format="json",
-        )
+        with (
+            override_settings(MEDIA_STORAGE="cloudinary"),
+            patch("profiles.views.cloudinary_public_id", return_value="source-photo"),
+            patch(
+                "cloudinary.uploader.upload",
+                return_value={"public_id": "matrimony_id_proofs/moved-photo"},
+            ),
+            patch("cloudinary.uploader.destroy", return_value={"result": "ok"}),
+        ):
+            response = self.client.post(
+                f"/api/admin/manage-users/{self.candidate.id}/photos/move-to-id-proof/",
+                {"url": image_url},
+                format="json",
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertFalse(UserPhoto.objects.filter(pk=photo.pk).exists())
         self.assertTrue(
-            IDProof.objects.filter(user=self.candidate, image_url=image_url).exists()
+            IDProof.objects.filter(
+                user=self.candidate,
+                public_id="matrimony_id_proofs/moved-photo",
+            ).exists()
         )
 
 
@@ -433,7 +637,7 @@ class ProfileWorkflowTests(TestCase):
         )
         IDProof.objects.create(
             user=candidate,
-            image_url="https://example.com/candidate-id.jpg",
+            public_id="matrimony_id_proofs/candidate-id",
         )
         selected = UserPhoto.objects.create(
             user=candidate,
@@ -474,6 +678,12 @@ class ProfileWorkflowTests(TestCase):
         self.assertTrue(candidate.is_verified)
         self.assertEqual(selected.moderation_status, "approved")
         self.assertFalse(UserPhoto.objects.filter(pk=unselected.pk).exists())
+        self.assertTrue(
+            IDProof.objects.filter(
+                user=candidate,
+                public_id="matrimony_id_proofs/candidate-id",
+            ).exists()
+        )
 
         response = self.client.post(
             f"/api/admin/verify-user/{candidate.pk}/",

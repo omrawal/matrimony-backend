@@ -253,7 +253,9 @@ class IDProof(models.Model):
     user = models.ForeignKey(
         CustomUser, related_name="id_proofs", on_delete=models.CASCADE
     )
-    image_url = models.URLField(max_length=500)
+    image_url = models.URLField(max_length=500, blank=True)
+    public_id = models.CharField(max_length=255, blank=True)
+    is_submitted = models.BooleanField(default=True)
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

@@ -2,14 +2,21 @@ from datetime import date, timedelta, datetime
 import os
 import time
 import secrets
+import mimetypes
+import requests
 from rest_framework.views import APIView
 import cloudinary.utils
+import cloudinary.uploader
+from cloudinary.exceptions import Error as CloudinaryError
 from rest_framework import generics, permissions, serializers, status
+from rest_framework.exceptions import APIException
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.permissions import IsAdminUser
 from rest_framework.authtoken.models import Token
 from django.contrib.auth import authenticate, login, logout
+from django.conf import settings
+from django.core.files.storage import default_storage
 from django.utils import timezone
 from django.db.models import Q
 from django.db import transaction
@@ -23,9 +30,69 @@ from .serializers import (
     ProfileViewLogSerializer,
     UserContactDetailsSerializer,
     UserSerializer,
+    admin_id_proof_links,
 )
 from .permissions import IsAdminUser as IsAdminUserPerm, HasAdminPermission, has_admin_permission, IsSuperUser
 from .audit import log_admin_action, log_participant_action
+from .id_proofs import cloudinary_public_id
+from .media_storage import (
+    local_media_key_from_url,
+    private_id_proof_storage,
+    save_local_id_proof,
+    save_local_profile_image,
+)
+
+
+class LegacyIDProofMigrationRequired(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "Migrate this legacy ID proof before deleting it."
+
+
+def _upload_private_id_proof(user, file_or_url, is_submitted=True):
+    if settings.MEDIA_STORAGE == "local":
+        public_id = save_local_id_proof(file_or_url)
+    else:
+        result = cloudinary.uploader.upload(
+            file_or_url,
+            folder=settings.CLOUDINARY_ID_PROOF_FOLDER,
+            resource_type="image",
+            type="authenticated",
+            use_filename=False,
+            unique_filename=True,
+        )
+        public_id = result.get("public_id")
+    if not public_id:
+        raise APIException("The selected media storage did not return an asset identifier.")
+    return IDProof.objects.create(
+        user=user,
+        public_id=public_id,
+        is_submitted=is_submitted,
+    )
+
+
+def _delete_private_id_proof_asset(proof):
+    if settings.MEDIA_STORAGE == "local":
+        if proof.public_id:
+            private_id_proof_storage().delete(proof.public_id)
+        return
+    if not proof.public_id:
+        if proof.image_url:
+            raise LegacyIDProofMigrationRequired()
+        return
+    result = cloudinary.uploader.destroy(
+        proof.public_id,
+        resource_type="image",
+        type="authenticated",
+        invalidate=True,
+    )
+    if result.get("result") not in {"ok", "not found"}:
+        raise APIException("Cloudinary could not delete the ID-proof asset.")
+
+
+def _delete_local_profile_image(photo):
+    if settings.MEDIA_STORAGE == "local" and photo.public_id:
+        default_storage.delete(photo.public_id)
+
 
 class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
@@ -226,22 +293,31 @@ class CloudinarySignatureView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
+        if settings.MEDIA_STORAGE == "local":
+            return Response(
+                {"error": "Direct Cloudinary uploads are disabled in local mode."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         timestamp = int(time.time())
+        cloudinary_config = cloudinary.config()
         # Any parameter we sign here MUST be passed exactly the same way from React
-        params_to_sign = {"timestamp": timestamp, "folder": "matrimony_profiles"}
+        params_to_sign = {
+            "timestamp": timestamp,
+            "folder": settings.CLOUDINARY_PROFILE_FOLDER,
+        }
 
         # Generates the secure SHA-1 hash using your hidden API Secret
         signature = cloudinary.utils.api_sign_request(
-            params_to_sign, os.getenv("CLOUDINARY_API_SECRET")
+            params_to_sign, cloudinary_config.api_secret
         )
 
         return Response(
             {
                 "signature": signature,
                 "timestamp": timestamp,
-                "folder": "matrimony_profiles",
-                "api_key": os.getenv("CLOUDINARY_API_KEY"),
-                "cloud_name": os.getenv("CLOUDINARY_CLOUD_NAME"),
+                "folder": settings.CLOUDINARY_PROFILE_FOLDER,
+                "api_key": cloudinary_config.api_key,
+                "cloud_name": cloudinary_config.cloud_name,
             }
         )
 
@@ -249,26 +325,133 @@ class CloudinarySignatureView(APIView):
 class CloudinaryUploadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_permissions(self):
+        if self.request.data.get("purpose") == "id_proof" and self.request.data.get("user_id"):
+            return [IsAdminUserPerm()]
+        return [permissions.IsAuthenticated()]
+
     def post(self, request):
-        # Get the file from the request
         file = request.FILES.get('file')
         if not file:
-            return Response({'error': 'No file provided'}, status=400)
+            return Response({'error': 'No file provided'}, status=status.HTTP_400_BAD_REQUEST)
+        is_id_proof = request.data.get("purpose") == "id_proof"
+        if is_id_proof and (
+            not file.content_type or not file.content_type.startswith("image/")
+        ):
+            return Response(
+                {"error": "ID proofs must be image files."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if is_id_proof and file.size > 10 * 1024 * 1024:
+            return Response(
+                {"error": "Images must be 10 MB or smaller."},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
 
-        # Upload directly to Cloudinary from server
+        if is_id_proof:
+            target_user = request.user
+            target_user_id = request.data.get("user_id")
+            if target_user_id:
+                target_user = generics.get_object_or_404(CustomUser, pk=target_user_id)
+            try:
+                proof = _upload_private_id_proof(
+                    target_user,
+                    file,
+                    is_submitted=target_user.pk != request.user.pk,
+                )
+            except CloudinaryError as exc:
+                return Response(
+                    {"error": f"Private ID-proof upload failed: {exc}"},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+            return Response(
+                {"id_proof_id": proof.pk},
+                status=status.HTTP_201_CREATED,
+            )
+
+        if settings.MEDIA_STORAGE == "local":
+            name, media_url = save_local_profile_image(file)
+            return Response(
+                {
+                    "secure_url": request.build_absolute_uri(media_url),
+                    "public_id": name,
+                }
+            )
+
         try:
-            import cloudinary.uploader
             result = cloudinary.uploader.upload(
                 file,
-                folder="matrimony_profiles",
-                resource_type="image"
+                folder=settings.CLOUDINARY_PROFILE_FOLDER,
+                resource_type="image",
             )
-            return Response({
-                'secure_url': result.get('secure_url'),
-                'public_id': result.get('public_id')
-            })
-        except Exception as e:
-            return Response({'error': str(e)}, status=400)
+        except CloudinaryError as exc:
+            return Response(
+                {"error": f"Image upload failed: {exc}"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response({
+            "secure_url": result.get("secure_url"),
+            "public_id": result.get("public_id"),
+        })
+
+
+class AdminIDProofImageView(APIView):
+    permission_classes = [IsAdminUserPerm]
+
+    def get(self, request, proof_id):
+        proof = generics.get_object_or_404(IDProof, pk=proof_id)
+        if not proof.public_id:
+            return Response(
+                {"error": "This ID proof still needs private-storage migration."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if settings.MEDIA_STORAGE == "local":
+            try:
+                with private_id_proof_storage().open(proof.public_id, "rb") as image_file:
+                    image_bytes = image_file.read()
+            except FileNotFoundError:
+                return Response(
+                    {"error": "The local ID-proof image is missing."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            content_type = mimetypes.guess_type(proof.public_id)[0] or "application/octet-stream"
+            response = HttpResponse(image_bytes, content_type=content_type)
+            response["Cache-Control"] = "private, no-store"
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
+
+        image_url, _ = cloudinary.utils.cloudinary_url(
+            proof.public_id,
+            resource_type="image",
+            type="authenticated",
+            secure=True,
+            sign_url=True,
+        )
+        try:
+            image_response = requests.get(image_url, timeout=(3, 20))
+        except requests.RequestException:
+            return Response(
+                {"error": "Unable to retrieve the private ID-proof image."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        if not image_response.ok:
+            return Response(
+                {"error": "Unable to retrieve the private ID-proof image."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        content_type = image_response.headers.get("Content-Type", "")
+        if not content_type.startswith("image/"):
+            return Response(
+                {"error": "Cloudinary returned an invalid ID-proof asset."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        response = HttpResponse(image_response.content, content_type=content_type)
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 
 class CompleteOnboardingView(APIView):
@@ -277,6 +460,56 @@ class CompleteOnboardingView(APIView):
     def post(self, request):
         user = request.user
         data = request.data
+        raw_proof_ids = data.get("id_proofs", [])
+        if not isinstance(raw_proof_ids, list) or not raw_proof_ids:
+            return Response(
+                {"id_proofs": "Upload at least one ID proof before submitting."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            proof_ids = [int(proof_id) for proof_id in raw_proof_ids]
+        except (TypeError, ValueError):
+            return Response(
+                {"id_proofs": "ID proofs must reference uploaded documents."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(set(proof_ids)) != len(proof_ids):
+            return Response(
+                {"id_proofs": "Duplicate ID proofs are not allowed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        owned_proofs = IDProof.objects.filter(
+            user=user,
+            pk__in=proof_ids,
+            public_id__gt="",
+        )
+        if owned_proofs.count() != len(proof_ids):
+            return Response(
+                {"id_proofs": "One or more uploaded ID proofs are invalid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        photo_urls = data.get("photos", [])
+        if not isinstance(photo_urls, list):
+            return Response(
+                {"photos": "Photos must be a list of uploaded images."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if any(not isinstance(url, str) for url in photo_urls):
+            return Response(
+                {"photos": "Photo URLs must be strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if settings.MEDIA_STORAGE == "local":
+            try:
+                photo_keys = [local_media_key_from_url(url) for url in photo_urls]
+            except ValueError as exc:
+                return Response(
+                    {"photos": str(exc)},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        else:
+            photo_keys = ["pending"] * len(photo_urls)
 
         user.education = data.get('education', user.education)
         user.profession = data.get('profession', user.profession)
@@ -310,12 +543,10 @@ class CompleteOnboardingView(APIView):
         user.save()
 
         # 1. Save Profile Photos
-        photo_urls = data.get("photos", [])
-
         # Check if the user already has a photo marked as their profile picture
         has_profile_pic = user.photos.filter(is_profile_pic=True).exists()
 
-        for index, url in enumerate(photo_urls):
+        for index, (url, photo_key) in enumerate(zip(photo_urls, photo_keys)):
             # If they don't have a profile pic, make the VERY FIRST uploaded photo the profile pic
             is_main = True if (index == 0 and not has_profile_pic) else False
 
@@ -323,14 +554,10 @@ class CompleteOnboardingView(APIView):
                 user=user,
                 image_url=url,
                 is_profile_pic=is_main,
-                public_id="pending",  # <-- Read the important note below about this!
+                public_id=photo_key,
             )
 
-        # 2. Save ID Proofs
-        id_urls = data.get("id_proofs", [])
-        for url in id_urls:
-            IDProof.objects.create(user=user, image_url=url)
-
+        owned_proofs.update(is_submitted=True)
         return Response({"message": "Documents submitted successfully."})
 
 
@@ -354,7 +581,7 @@ class AdminPendingUserSerializer(serializers.ModelSerializer):
         return combined if combined else obj.username
 
     def get_id_proofs(self, obj):
-        return [proof.image_url for proof in obj.id_proofs.all()]
+        return admin_id_proof_links(obj.id_proofs.filter(is_submitted=True))
 
     def get_profile_photos(self, obj):
         return list(
@@ -370,7 +597,8 @@ class PendingVerificationListView(generics.ListAPIView):
     def get_queryset(self):
         # Fetch users who are NOT verified, but HAVE uploaded ID proofs
         return CustomUser.objects.filter(
-            is_verified=False, id_proofs__isnull=False
+            is_verified=False,
+            id_proofs__is_submitted=True,
         ).distinct()
 
 
@@ -413,9 +641,12 @@ class AdminVerifyUserView(APIView):
                     )
 
                 # 2. Delete any UserPhoto where the URL is NOT in the approved list
-                user.photos.filter(moderation_status="pending").exclude(
-                    image_url__in=approved_photos
-                ).delete()
+                rejected_photos = user.photos.filter(
+                    moderation_status="pending"
+                ).exclude(image_url__in=approved_photos)
+                for photo in rejected_photos:
+                    _delete_local_profile_image(photo)
+                    photo.delete()
 
                 for photo in user.photos.filter(
                     moderation_status="pending",
@@ -439,7 +670,6 @@ class AdminVerifyUserView(APIView):
                 user.visibility_expires_at = timezone.now() + timedelta(days=180)
                 user.renewal_pending = False
                 user.save()
-                user.id_proofs.all().delete()
                 log_admin_action(request, 'update', 'verification', user.pk,
                                  resource_repr=f'{user.username} ({user.email})',
                                  changes={'verification': 'approved'},
@@ -449,8 +679,9 @@ class AdminVerifyUserView(APIView):
                 )
 
             elif action == "reject":
-                # Delete ID proofs to reset them to unverified status
-                user.id_proofs.all().delete()
+                for proof in user.id_proofs.all():
+                    _delete_private_id_proof_asset(proof)
+                    proof.delete()
                 log_admin_action(request, 'update', 'verification', user.pk,
                                  resource_repr=f'{user.username} ({user.email})',
                                  changes={'verification': 'rejected'},
@@ -478,11 +709,21 @@ class ManagePhotosView(APIView):
         if action == "add":
             # If they have no profile picture, make this one the profile picture
             is_main = not user.photos.filter(is_profile_pic=True).exists()
+            if settings.MEDIA_STORAGE == "local":
+                try:
+                    photo_key = local_media_key_from_url(url)
+                except ValueError as exc:
+                    return Response(
+                        {"error": str(exc)},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                photo_key = "managed_upload"
             UserPhoto.objects.create(
                 user=user,
                 image_url=url,
                 is_profile_pic=is_main,
-                public_id="managed_upload",
+                public_id=photo_key,
             )
             return Response({"message": "Photo added successfully."})
 
@@ -490,6 +731,7 @@ class ManagePhotosView(APIView):
             photo = user.photos.filter(image_url=url).first()
             if photo:
                 was_main = photo.is_profile_pic
+                _delete_local_profile_image(photo)
                 photo.delete()
                 # If they deleted their main profile picture, automatically assign the next available one
                 if was_main:
@@ -561,33 +803,97 @@ class AdminManageUserPhotosView(APIView):
             user = CustomUser.objects.get(id=user_id)
             url = request.data.get("url")
 
-            if not url:
-                return Response(
-                    {"error": "URL is required."}, status=status.HTTP_400_BAD_REQUEST
-                )
-
             # --- ID PROOF ACTIONS ---
             if action == "add-id-proof":
-                IDProof.objects.create(user=user, image_url=url)
-                return Response({"message": "ID Proof added by admin successfully."})
+                return Response(
+                    {"error": "Upload ID proofs through the private upload endpoint."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
             elif action == "delete-id-proof":
-                id_proof = user.id_proofs.filter(image_url=url).first()
+                proof_id = request.data.get("proof_id")
+                id_proof = user.id_proofs.filter(pk=proof_id).first()
                 if id_proof:
+                    if not id_proof.public_id:
+                        return Response(
+                            {"error": "Migrate this legacy ID proof before deleting it."},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    _delete_private_id_proof_asset(id_proof)
                     id_proof.delete()
                     return Response({"message": "ID Proof deleted by admin."})
                 return Response({"error": "ID Proof not found."}, status=status.HTTP_404_NOT_FOUND)
 
             elif action == "move-to-id-proof":
+                if not url:
+                    return Response(
+                        {"error": "URL is required."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 photo = user.photos.filter(image_url=url).first()
                 if not photo:
                     return Response(
                         {"error": "Profile photo not found."},
                         status=status.HTTP_404_NOT_FOUND,
                     )
+                if (
+                    user.photos.filter(image_url=url).exclude(pk=photo.pk).exists()
+                    or IDProof.objects.filter(image_url=url).exists()
+                ):
+                    return Response(
+                        {"error": "This image is shared; separate it before moving to ID proofs."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                if settings.MEDIA_STORAGE == "local":
+                    try:
+                        photo_key = (
+                            photo.public_id
+                            if photo.public_id and photo.public_id != "pending"
+                            else local_media_key_from_url(url)
+                        )
+                        with default_storage.open(photo_key, "rb") as photo_file:
+                            proof = _upload_private_id_proof(user, photo_file)
+                    except (FileNotFoundError, ValueError):
+                        return Response(
+                            {"error": "The local profile image could not be opened."},
+                            status=status.HTTP_404_NOT_FOUND,
+                        )
+                    default_storage.delete(photo_key)
+                else:
+                    try:
+                        source_public_id = cloudinary_public_id(
+                            url, cloudinary.config().cloud_name
+                        )
+                    except ValueError as exc:
+                        return Response(
+                            {"error": str(exc)},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    proof = _upload_private_id_proof(user, url)
+                    try:
+                        deletion = cloudinary.uploader.destroy(
+                            source_public_id,
+                            resource_type="image",
+                            type="upload",
+                            invalidate=True,
+                        )
+                    except CloudinaryError:
+                        _delete_private_id_proof_asset(proof)
+                        proof.delete()
+                        return Response(
+                            {"error": "Could not invalidate the original public image."},
+                            status=status.HTTP_502_BAD_GATEWAY,
+                        )
+                    if deletion.get("result") not in {"ok", "not found"}:
+                        _delete_private_id_proof_asset(proof)
+                        proof.delete()
+                        return Response(
+                            {"error": "Could not invalidate the original public image."},
+                            status=status.HTTP_502_BAD_GATEWAY,
+                        )
 
                 with transaction.atomic():
-                    IDProof.objects.get_or_create(user=user, image_url=url)
                     was_profile_pic = photo.is_profile_pic
                     photo.delete()
                     if was_profile_pic:
@@ -601,6 +907,16 @@ class AdminManageUserPhotosView(APIView):
 
             # --- NEW: ADD PHOTO ACTION ---
             if action == "add":
+                if settings.MEDIA_STORAGE == "local":
+                    try:
+                        photo_key = local_media_key_from_url(url)
+                    except ValueError as exc:
+                        return Response(
+                            {"error": str(exc)},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                else:
+                    photo_key = "admin_managed_upload"
                 is_main = not user.photos.filter(is_profile_pic=True).exists()
                 from .models import UserPhoto  # ensure imported
 
@@ -608,7 +924,7 @@ class AdminManageUserPhotosView(APIView):
                     user=user,
                     image_url=url,
                     is_profile_pic=is_main,
-                    public_id="admin_managed_upload",
+                    public_id=photo_key,
                 )
                 return Response({"message": "Photo added by admin successfully."})
 
@@ -617,6 +933,7 @@ class AdminManageUserPhotosView(APIView):
                 photo = user.photos.filter(image_url=url).first()
                 if photo:
                     was_main = photo.is_profile_pic
+                    _delete_local_profile_image(photo)
                     photo.delete()
                     if was_main:
                         next_photo = user.photos.filter(moderation_status="approved").first()

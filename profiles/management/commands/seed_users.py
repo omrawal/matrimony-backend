@@ -3,9 +3,14 @@ import random
 from datetime import date, timedelta
 
 import cloudinary.uploader
-from django.core.management.base import BaseCommand
+import requests
+from cloudinary.exceptions import Error as CloudinaryError
+from django.conf import settings
+from django.core.files.base import ContentFile
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from profiles.media_storage import save_local_profile_image
 from profiles.models import CustomUser, UserPhoto
 
 # ---------------------------------------------------------------------------
@@ -114,7 +119,20 @@ DUMMY_FEMALE_IMAGES = [
 
 
 def upload_image_to_cloudinary(image_url, folder, public_id_prefix):
-    """Upload an image to Cloudinary and return the secure URL and public_id"""
+    """Store a seed image in the storage selected for this environment."""
+    if settings.MEDIA_STORAGE == "local":
+        try:
+            response = requests.get(image_url, timeout=(3, 20))
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise CommandError(f"Could not download a seed profile image: {exc}") from exc
+        if not response.headers.get("Content-Type", "").startswith("image/"):
+            raise CommandError("The seed image source did not return an image.")
+        name, media_url = save_local_profile_image(
+            ContentFile(response.content, name=f"{public_id_prefix}.jpg")
+        )
+        return media_url, name
+
     try:
         result = cloudinary.uploader.upload(
             image_url,
@@ -128,10 +146,8 @@ def upload_image_to_cloudinary(image_url, folder, public_id_prefix):
             ]
         )
         return result['secure_url'], result['public_id']
-    except Exception as e:
-        print(f"Warning: Failed to upload image to Cloudinary: {e}")
-        # Fallback to original URL if Cloudinary fails
-        return image_url, f"fallback_{public_id_prefix}_{random.randint(10000, 99999)}"
+    except CloudinaryError as exc:
+        raise CommandError(f"Could not upload a seed image to Cloudinary: {exc}") from exc
 
 
 def random_dob(min_age: int, max_age: int) -> date:
@@ -293,14 +309,14 @@ class Command(BaseCommand):
                 user.set_password(DEV_PASSWORD)
                 user.save()
 
-                # Upload 1-3 photos to Cloudinary for each user
+                # Upload 1-3 photos to the active environment's storage
                 num_photos = random.randint(1, 3)
                 selected_images = random.sample(dummy_images, min(num_photos, len(dummy_images)))
 
                 for idx, img_url in enumerate(selected_images):
                     cloudinary_url, public_id = upload_image_to_cloudinary(
                         img_url,
-                        folder='matrimony_profiles/seed',
+                        folder=f'{settings.CLOUDINARY_PROFILE_FOLDER}/seed',
                         public_id_prefix=f'{gender}_{user.username}'
                     )
                     UserPhoto.objects.create(
@@ -341,7 +357,10 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             '  Note: pref_age_min / pref_age_max were auto-calculated from DOB.'
         ))
-        self.stdout.write(self.style.SUCCESS(
-            '  Profile images uploaded to Cloudinary (folder: matrimony_profiles/seed)'
-        ))
+        storage_summary = (
+            "local media"
+            if settings.MEDIA_STORAGE == "local"
+            else f"Cloudinary (folder: {settings.CLOUDINARY_PROFILE_FOLDER}/seed)"
+        )
+        self.stdout.write(self.style.SUCCESS(f"  Profile images stored in {storage_summary}"))
         self.stdout.write('')

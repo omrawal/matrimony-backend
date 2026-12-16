@@ -18,7 +18,7 @@ class UserPhotoInline(admin.TabularInline):
 class IDProofInline(admin.TabularInline):
     model = IDProof
     extra = 0
-    fields = ("image_url", "uploaded_at")
+    fields = ("public_id", "image_url", "uploaded_at")
     readonly_fields = ("uploaded_at",)
 
 

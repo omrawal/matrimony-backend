@@ -4,6 +4,7 @@ from django.urls import path
 from .views import (
     AdminCreateUserView,
     AdminExportPdfView,
+    AdminIDProofImageView,
     AdminManageUserPhotosView,
     AdminPhotoModerateView,
     AdminPhotosPendingView,
@@ -68,6 +69,11 @@ urlpatterns = [
     path("get-signature/", CloudinarySignatureView.as_view()),
     path("cloudinary-upload/", CloudinaryUploadView.as_view()),
     path("complete-onboarding/", CompleteOnboardingView.as_view()),
+    path(
+        "admin/id-proofs/<int:proof_id>/image/",
+        AdminIDProofImageView.as_view(),
+        name="admin-id-proof-image",
+    ),
 
     path("me/photos/<str:action>/", ManagePhotosView.as_view(), name="manage_photos"),
     path("me/shortlists/", ShortlistedUsersAPIView.as_view()),
