@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from django.urls import reverse
-from .models import CustomUser, IDProof, ProfileViewLog, UserPhoto, Report, SystemSetting
+from .models import CustomUser, IDProof, Interest, ProfileViewLog, UserPhoto, Report, SystemSetting
 from datetime import datetime
 
 
@@ -65,6 +65,7 @@ class UserSerializer(serializers.ModelSerializer):
     full_name = serializers.SerializerMethodField()
     album = serializers.SerializerMethodField()
     pending_photos = serializers.SerializerMethodField()
+    photo_summary = serializers.SerializerMethodField()
 
     # photos_data = serializers.ListField(
     #     child=serializers.DictField(), write_only=True, required=False
@@ -127,6 +128,7 @@ class UserSerializer(serializers.ModelSerializer):
             "must_change_password",
             "album",
             "pending_photos",
+            "photo_summary",
             "id_proofs",
             "is_hidden",
             "is_shortlisted",  # Added here
@@ -203,12 +205,18 @@ class UserSerializer(serializers.ModelSerializer):
         # If they are not verified, ID proof status is admin-only
         request = self.context.get("request")
         if request and request.user and request.user.is_authenticated and request.user.is_staff:
-            if obj.id_proofs.exists():
+            if obj.id_proofs.filter(is_submitted=True).exists():
                 return "pending"
             return "unverified"
         # Regular users: if they have submitted ID proofs but not yet
         # verified, show "pending" only when viewing THEIR OWN profile.
-        if obj.id_proofs.exists() and obj.id == request.user.id:
+        if (
+            request
+            and request.user
+            and request.user.is_authenticated
+            and obj.id_proofs.filter(is_submitted=True).exists()
+            and obj.id == request.user.id
+        ):
             return "pending"
         return "unverified"
 
@@ -237,6 +245,21 @@ class UserSerializer(serializers.ModelSerializer):
             )
         return []
 
+    def get_photo_summary(self, obj):
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated or (
+            request.user.id != obj.id and not request.user.is_admin_user
+        ):
+            return None
+
+        counts = {"approved": 0, "pending": 0, "rejected": 0}
+        for photo_status in obj.photos.values_list("moderation_status", flat=True):
+            counts[photo_status] = counts.get(photo_status, 0) + 1
+        return {
+            **counts,
+            "total": sum(counts.values()),
+        }
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
         request = self.context.get("request")
@@ -249,6 +272,7 @@ class UserSerializer(serializers.ModelSerializer):
         if not can_view_private_details:
             for field in ("address", "mother_contact", "father_contact"):
                 data.pop(field, None)
+            data.pop("photo_summary", None)
         return data
 
     def get_age(self, obj):
@@ -285,6 +309,22 @@ class UserContactDetailsSerializer(serializers.ModelSerializer):
             "father_contact",
         ]
 
+
+class InterestRequestSerializer(serializers.ModelSerializer):
+    sender_details = UserSerializer(source="sender", read_only=True)
+    recipient_details = UserSerializer(source="recipient", read_only=True)
+    status = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Interest
+        fields = [
+            "id",
+            "sender_details",
+            "recipient_details",
+            "status",
+            "created_at",
+            "responded_at",
+        ]
 
 class UserPhotoSerializer(serializers.ModelSerializer):
     user_full_name = serializers.SerializerMethodField()

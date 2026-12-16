@@ -22,6 +22,11 @@ from .views import (
     PendingVerificationListView,
     ShortlistedUsersAPIView,
     ToggleShortlistAPIView,
+    InterestRequestView,
+    MyInterestListView,
+    MyMutualMatchesView,
+    InterestResponseView,
+    InterestWithdrawView,
     UserList,
     UserDetail,
     UserLoginView,
@@ -78,9 +83,14 @@ urlpatterns = [
 
     path("me/photos/<str:action>/", ManagePhotosView.as_view(), name="manage_photos"),
     path("me/shortlists/", ShortlistedUsersAPIView.as_view()),
+    path("me/interests/matches/", MyMutualMatchesView.as_view()),
+    path("me/interests/<str:direction>/", MyInterestListView.as_view()),
 
     path("users/<int:user_id>/contact/", ViewContactDetailsAPI.as_view()),
     path("users/<int:user_id>/shortlist/", ToggleShortlistAPIView.as_view()),
+    path("users/<int:user_id>/interest/", InterestRequestView.as_view()),
+    path("interests/<int:interest_id>/respond/", InterestResponseView.as_view()),
+    path("interests/<int:interest_id>/", InterestWithdrawView.as_view()),
     
     path("admin/pending-verifications/", PendingVerificationListView.as_view()),
     path("admin/verify-user/<int:user_id>/", AdminVerifyUserView.as_view()),

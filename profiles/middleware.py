@@ -10,7 +10,6 @@ ADMIN_PREFIX = '/api/admin/'
 PARTICIPANT_RULES = [
     ('POST', '/login/', 'login', 'auth'),
     ('POST', '/logout/', 'logout', 'auth'),
-    ('POST', '/complete-onboarding/', 'update', 'user'),
     ('GET', '/contact/', 'view', 'contact'),
 ]
 

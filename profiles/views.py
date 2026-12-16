@@ -24,7 +24,7 @@ from django.db import transaction
 from django.http import Http404, HttpResponse, StreamingHttpResponse
 
 from .models import (
-    ContactViewLog, CustomUser, IDProof, ProfileViewLog, Shortlist, UserPhoto,
+    ContactViewLog, CustomUser, IDProof, Interest, ProfileViewLog, Shortlist, UserPhoto,
     AdminGroup, AdminUser, AdminAuditLog
 )
 from .serializers import (
@@ -32,6 +32,7 @@ from .serializers import (
     UserContactDetailsSerializer,
     UserSerializer,
     admin_id_proof_links,
+    InterestRequestSerializer,
 )
 from .permissions import IsAdminUser as IsAdminUserPerm, HasAdminPermission, has_admin_permission, IsSuperUser
 from .audit import log_admin_action, log_participant_action
@@ -93,6 +94,34 @@ def _delete_private_id_proof_asset(proof):
 def _delete_local_profile_image(photo):
     if settings.MEDIA_STORAGE == "local" and photo.public_id:
         default_storage.delete(photo.public_id)
+
+
+def _audit_profile_event(
+    request,
+    target_user,
+    event_type,
+    action,
+    resource_type,
+    resource_id,
+    resource_repr=None,
+    changes=None,
+):
+    target_name = target_user.get_full_name() or target_user.username
+    log_participant_action(
+        request,
+        action,
+        resource_type,
+        resource_id,
+        resource_repr=resource_repr or f"{target_name} ({target_user.username})",
+        changes=changes,
+        metadata={
+            "event_type": event_type,
+            "participant": target_user.email or target_user.username,
+            "target_user_id": target_user.pk,
+            "target_username": target_user.username,
+            "target_name": target_name,
+        },
+    )
 
 
 class UserList(generics.ListCreateAPIView):
@@ -204,13 +233,28 @@ class UserDetail(generics.RetrieveUpdateDestroyAPIView):
 
     def perform_update(self, serializer):
         serializer.save()
-        if serializer.instance.pk == self.request.user.pk:
-            log_participant_action(
-                self.request, "update", "profile", serializer.instance.pk,
-                resource_repr=f"{serializer.instance.username} ({serializer.instance.email or serializer.instance.get_full_name()})",
-                changes={"fields": sorted(serializer.validated_data.keys())},
-                metadata={"event_type": "profile_edited"},
-            )
+        target = serializer.instance
+        is_self_edit = target.pk == self.request.user.pk
+        _audit_profile_event(
+            self.request,
+            target,
+            "profile_edited" if is_self_edit else "profile_edited_by_admin",
+            "update",
+            "profile",
+            target.pk,
+            changes={"fields": sorted(serializer.validated_data.keys())},
+        )
+
+    def perform_destroy(self, instance):
+        _audit_profile_event(
+            self.request,
+            instance,
+            "profile_deleted",
+            "delete",
+            "profile",
+            instance.pk,
+        )
+        super().perform_destroy(instance)
 
 
 # New API endpoint view to read logs belonging to current user
@@ -232,11 +276,14 @@ class CurrentUserView(generics.RetrieveUpdateAPIView):
 
     def perform_update(self, serializer):
         serializer.save()
-        log_participant_action(
-            self.request, "update", "profile", self.request.user.pk,
-            resource_repr=f"{self.request.user.username} ({self.request.user.email or self.request.user.get_full_name()})",
+        _audit_profile_event(
+            self.request,
+            self.request.user,
+            "profile_edited",
+            "update",
+            "profile",
+            self.request.user.pk,
             changes={"fields": sorted(serializer.validated_data.keys())},
-            metadata={"event_type": "profile_edited"},
         )
 
 
@@ -365,6 +412,15 @@ class CloudinaryUploadView(APIView):
                     {"error": f"Private ID-proof upload failed: {exc}"},
                     status=status.HTTP_502_BAD_GATEWAY,
                 )
+            _audit_profile_event(
+                request,
+                target_user,
+                "id_proof_uploaded",
+                "create",
+                "id_proof",
+                proof.pk,
+                resource_repr=f"ID proof {proof.pk}",
+            )
             return Response(
                 {"id_proof_id": proof.pk},
                 status=status.HTTP_201_CREATED,
@@ -542,6 +598,21 @@ class CompleteOnboardingView(APIView):
         user.weight = data.get('weight', user.weight)
         user.complexion = data.get('complexion', user.complexion)
         user.save()
+        onboarding_fields = [
+            "education", "profession", "date_of_birth", "time_of_birth",
+            "place_of_birth", "astrology", "diet", "drink", "mother_name",
+            "father_name", "mother_contact", "father_contact", "address",
+            "cast", "location", "height", "weight", "complexion",
+        ]
+        _audit_profile_event(
+            request,
+            user,
+            "profile_edited",
+            "update",
+            "profile",
+            user.pk,
+            changes={"fields": [field for field in onboarding_fields if field in data]},
+        )
 
         # 1. Save Profile Photos
         # Check if the user already has a photo marked as their profile picture
@@ -551,14 +622,34 @@ class CompleteOnboardingView(APIView):
             # If they don't have a profile pic, make the VERY FIRST uploaded photo the profile pic
             is_main = True if (index == 0 and not has_profile_pic) else False
 
-            UserPhoto.objects.create(
+            photo = UserPhoto.objects.create(
                 user=user,
                 image_url=url,
                 is_profile_pic=is_main,
                 public_id=photo_key,
             )
+            _audit_profile_event(
+                request,
+                user,
+                "profile_photo_uploaded",
+                "create",
+                "photo",
+                photo.pk,
+                resource_repr=f"Profile photo {photo.pk}",
+            )
 
+        submitted_proof_ids = list(owned_proofs.values_list("pk", flat=True))
         owned_proofs.update(is_submitted=True)
+        for proof_id in submitted_proof_ids:
+            _audit_profile_event(
+                request,
+                user,
+                "id_proof_submitted",
+                "update",
+                "id_proof",
+                proof_id,
+                resource_repr=f"ID proof {proof_id}",
+            )
         return Response({"message": "Documents submitted successfully."})
 
 
@@ -646,8 +737,18 @@ class AdminVerifyUserView(APIView):
                     moderation_status="pending"
                 ).exclude(image_url__in=approved_photos)
                 for photo in rejected_photos:
+                    photo_id = photo.pk
                     _delete_local_profile_image(photo)
                     photo.delete()
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "profile_photo_rejected",
+                        "update",
+                        "photo",
+                        photo_id,
+                        resource_repr=f"Profile photo {photo_id} rejected during profile review",
+                    )
 
                 for photo in user.photos.filter(
                     moderation_status="pending",
@@ -655,6 +756,15 @@ class AdminVerifyUserView(APIView):
                 ):
                     photo.moderation_status = "approved"
                     photo.save(update_fields=["moderation_status"])
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "profile_photo_approved",
+                        "update",
+                        "photo",
+                        photo.pk,
+                        resource_repr=f"Profile photo {photo.pk} approved during profile review",
+                    )
 
                 # 3. Safety Check: If they deleted the main profile pic, assign a new one
                 remaining_photos = user.photos.filter(moderation_status="approved")
@@ -671,22 +781,42 @@ class AdminVerifyUserView(APIView):
                 user.visibility_expires_at = timezone.now() + timedelta(days=180)
                 user.renewal_pending = False
                 user.save()
-                log_admin_action(request, 'update', 'verification', user.pk,
-                                 resource_repr=f'{user.username} ({user.email})',
-                                 changes={'verification': 'approved'},
-                                 metadata={'participant': user.email, 'event_type': 'profile_approved'})
+                _audit_profile_event(
+                    request,
+                    user,
+                    "profile_approved",
+                    "update",
+                    "verification",
+                    user.pk,
+                    changes={"verification": "approved"},
+                )
                 return Response(
                     {"message": "User approved and photos filtered successfully."}
                 )
 
             elif action == "reject":
                 for proof in user.id_proofs.all():
+                    proof_id = proof.pk
                     _delete_private_id_proof_asset(proof)
                     proof.delete()
-                log_admin_action(request, 'update', 'verification', user.pk,
-                                 resource_repr=f'{user.username} ({user.email})',
-                                 changes={'verification': 'rejected'},
-                                 metadata={'participant': user.email, 'event_type': 'profile_rejected'})
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "id_proof_deleted",
+                        "delete",
+                        "id_proof",
+                        proof_id,
+                        resource_repr=f"ID proof {proof_id} removed during profile rejection",
+                    )
+                _audit_profile_event(
+                    request,
+                    user,
+                    "profile_rejected",
+                    "update",
+                    "verification",
+                    user.pk,
+                    changes={"verification": "rejected"},
+                )
                 return Response({"message": "User rejected. They must re-upload."})
 
         except CustomUser.DoesNotExist:
@@ -720,11 +850,20 @@ class ManagePhotosView(APIView):
                     )
             else:
                 photo_key = "managed_upload"
-            UserPhoto.objects.create(
+            photo = UserPhoto.objects.create(
                 user=user,
                 image_url=url,
                 is_profile_pic=is_main,
                 public_id=photo_key,
+            )
+            _audit_profile_event(
+                request,
+                user,
+                "profile_photo_uploaded",
+                "create",
+                "photo",
+                photo.pk,
+                resource_repr=f"Profile photo {photo.pk}",
             )
             return Response({"message": "Photo added successfully."})
 
@@ -732,24 +871,62 @@ class ManagePhotosView(APIView):
             photo = user.photos.filter(image_url=url).first()
             if photo:
                 was_main = photo.is_profile_pic
+                photo_id = photo.pk
                 _delete_local_profile_image(photo)
                 photo.delete()
+                _audit_profile_event(
+                    request,
+                    user,
+                    "profile_photo_deleted",
+                    "delete",
+                    "photo",
+                    photo_id,
+                    resource_repr=f"Profile photo {photo_id}",
+                )
                 # If they deleted their main profile picture, automatically assign the next available one
                 if was_main:
                     next_photo = user.photos.filter(moderation_status="approved").first()
                     if next_photo:
                         next_photo.is_profile_pic = True
                         next_photo.save()
+                        _audit_profile_event(
+                            request,
+                            user,
+                            "profile_picture_changed",
+                            "update",
+                            "photo",
+                            next_photo.pk,
+                            resource_repr=f"Profile photo {next_photo.pk} selected",
+                            changes={"selected_photo_id": next_photo.pk},
+                        )
             return Response({"message": "Photo deleted."})
 
         elif action == "set-profile":
-            if not user.photos.filter(image_url=url, moderation_status="approved").exists():
+            photo = user.photos.filter(image_url=url, moderation_status="approved").first()
+            if not photo:
                 return Response(
                     {"error": "Only approved photos can be set as the profile picture."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            previous_photo = user.photos.filter(is_profile_pic=True).first()
+            if previous_photo and previous_photo.pk == photo.pk:
+                return Response({"message": "Profile picture is already selected."})
             user.photos.update(is_profile_pic=False)
-            user.photos.filter(image_url=url, moderation_status="approved").update(is_profile_pic=True)
+            photo.is_profile_pic = True
+            photo.save(update_fields=["is_profile_pic"])
+            _audit_profile_event(
+                request,
+                user,
+                "profile_picture_changed",
+                "update",
+                "photo",
+                photo.pk,
+                resource_repr=f"Profile photo {photo.pk} selected",
+                changes={
+                    "from_photo_id": previous_photo.pk if previous_photo else None,
+                    "to_photo_id": photo.pk,
+                },
+            )
             return Response({"message": "Profile picture updated."})
 
         return Response(
@@ -778,15 +955,26 @@ class AdminUserManagementView(APIView):
             if serializer.is_valid():
                 was_hidden = user.is_hidden
                 serializer.save()
+                edited_fields = sorted(set(serializer.validated_data) - {"is_hidden"})
+                if edited_fields:
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "profile_edited_by_admin",
+                        "update",
+                        "profile",
+                        user.pk,
+                        changes={"fields": edited_fields},
+                    )
                 if user.is_hidden != was_hidden:
-                    log_admin_action(
-                        request, "update", "profile", user.pk,
-                        resource_repr=f"{user.username} ({user.email})",
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "profile_visibility_changed",
+                        "update",
+                        "profile",
+                        user.pk,
                         changes={"visible": {"from": not was_hidden, "to": not user.is_hidden}},
-                        metadata={
-                            "participant": user.email or user.username,
-                            "event_type": "profile_visibility_changed",
-                        },
                     )
                 return Response(serializer.data)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -820,8 +1008,18 @@ class AdminManageUserPhotosView(APIView):
                             {"error": "Migrate this legacy ID proof before deleting it."},
                             status=status.HTTP_409_CONFLICT,
                         )
+                    proof_id = id_proof.pk
                     _delete_private_id_proof_asset(id_proof)
                     id_proof.delete()
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "id_proof_deleted",
+                        "delete",
+                        "id_proof",
+                        proof_id,
+                        resource_repr=f"ID proof {proof_id}",
+                    )
                     return Response({"message": "ID Proof deleted by admin."})
                 return Response({"error": "ID Proof not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -896,12 +1094,31 @@ class AdminManageUserPhotosView(APIView):
 
                 with transaction.atomic():
                     was_profile_pic = photo.is_profile_pic
+                    photo_id = photo.pk
                     photo.delete()
                     if was_profile_pic:
                         next_photo = user.photos.filter(moderation_status="approved").first()
                         if next_photo:
                             next_photo.is_profile_pic = True
                             next_photo.save(update_fields=["is_profile_pic"])
+                _audit_profile_event(
+                    request,
+                    user,
+                    "id_proof_uploaded",
+                    "create",
+                    "id_proof",
+                    proof.pk,
+                    resource_repr=f"ID proof {proof.pk}",
+                )
+                _audit_profile_event(
+                    request,
+                    user,
+                    "profile_photo_moved_to_id_proof",
+                    "update",
+                    "photo",
+                    photo_id,
+                    resource_repr=f"Profile photo {photo_id} moved to ID proofs",
+                )
                 return Response(
                     {"message": "Photo moved to confidential ID proofs."}
                 )
@@ -921,11 +1138,20 @@ class AdminManageUserPhotosView(APIView):
                 is_main = not user.photos.filter(is_profile_pic=True).exists()
                 from .models import UserPhoto  # ensure imported
 
-                UserPhoto.objects.create(
+                photo = UserPhoto.objects.create(
                     user=user,
                     image_url=url,
                     is_profile_pic=is_main,
                     public_id=photo_key,
+                )
+                _audit_profile_event(
+                    request,
+                    user,
+                    "profile_photo_uploaded",
+                    "create",
+                    "photo",
+                    photo.pk,
+                    resource_repr=f"Profile photo {photo.pk}",
                 )
                 return Response({"message": "Photo added by admin successfully."})
 
@@ -934,23 +1160,61 @@ class AdminManageUserPhotosView(APIView):
                 photo = user.photos.filter(image_url=url).first()
                 if photo:
                     was_main = photo.is_profile_pic
+                    photo_id = photo.pk
                     _delete_local_profile_image(photo)
                     photo.delete()
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "profile_photo_deleted",
+                        "delete",
+                        "photo",
+                        photo_id,
+                        resource_repr=f"Profile photo {photo_id}",
+                    )
                     if was_main:
                         next_photo = user.photos.filter(moderation_status="approved").first()
                         if next_photo:
                             next_photo.is_profile_pic = True
                             next_photo.save()
+                            _audit_profile_event(
+                                request,
+                                user,
+                                "profile_picture_changed",
+                                "update",
+                                "photo",
+                                next_photo.pk,
+                                resource_repr=f"Profile photo {next_photo.pk} selected",
+                                changes={"selected_photo_id": next_photo.pk},
+                            )
                 return Response({"message": "Photo deleted by admin."})
 
             elif action == "set-profile":
-                if not user.photos.filter(image_url=url, moderation_status="approved").exists():
+                photo = user.photos.filter(image_url=url, moderation_status="approved").first()
+                if not photo:
                     return Response(
                         {"error": "Only approved photos can be set as the profile picture."},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
+                previous_photo = user.photos.filter(is_profile_pic=True).first()
+                if previous_photo and previous_photo.pk == photo.pk:
+                    return Response({"message": "Profile picture is already selected."})
                 user.photos.update(is_profile_pic=False)
-                user.photos.filter(image_url=url, moderation_status="approved").update(is_profile_pic=True)
+                photo.is_profile_pic = True
+                photo.save(update_fields=["is_profile_pic"])
+                _audit_profile_event(
+                    request,
+                    user,
+                    "profile_picture_changed",
+                    "update",
+                    "photo",
+                    photo.pk,
+                    resource_repr=f"Profile photo {photo.pk} selected",
+                    changes={
+                        "from_photo_id": previous_photo.pk if previous_photo else None,
+                        "to_photo_id": photo.pk,
+                    },
+                )
                 return Response({"message": "Profile picture updated by admin."})
 
         except CustomUser.DoesNotExist:
@@ -1151,6 +1415,240 @@ class ShortlistedUsersAPIView(generics.ListAPIView):
             visibility_expires_at__gte=timezone.now(),
         )
 
+
+def _interest_target(request, user_id):
+    viewer = request.user
+    if viewer.is_admin_user or viewer.is_staff or viewer.is_superuser:
+        raise PermissionDenied("Admin and staff accounts cannot use member interests.")
+    if not viewer.is_verified or viewer.is_hidden or not viewer.visibility_expires_at or viewer.visibility_expires_at < timezone.now():
+        raise PermissionDenied("Your profile must be verified and visible to express interest.")
+    if viewer.pk == user_id:
+        raise serializers.ValidationError("You cannot express interest in your own profile.")
+
+    target = CustomUser.objects.filter(
+        pk=user_id,
+        is_verified=True,
+        is_hidden=False,
+        is_superuser=False,
+        is_staff=False,
+        is_admin_user=False,
+        visibility_expires_at__gte=timezone.now(),
+    ).first()
+    if not target:
+        raise Http404("Profile is not currently visible.")
+    return target
+
+
+class InterestRequestView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, user_id):
+        target = _interest_target(request, user_id)
+        interest = Interest.objects.filter(sender=request.user, recipient=target).first()
+        if not interest:
+            return Response({"status": "none", "interest_id": None})
+        return Response({
+            "status": interest.status,
+            "interest_id": interest.pk,
+        })
+
+    def post(self, request, user_id):
+        target = _interest_target(request, user_id)
+        interest, created = Interest.objects.get_or_create(
+            sender=request.user,
+            recipient=target,
+            defaults={"status": Interest.STATUS_PENDING},
+        )
+        previous_status = None
+        if not created:
+            with transaction.atomic():
+                interest = Interest.objects.select_for_update().get(pk=interest.pk)
+                if interest.status in {Interest.STATUS_WITHDRAWN, Interest.STATUS_IGNORED}:
+                    previous_status = interest.status
+                    now = timezone.now()
+                    interest.status = Interest.STATUS_PENDING
+                    interest.created_at = now
+                    interest.responded_at = None
+                    interest.save(update_fields=["status", "created_at", "responded_at", "updated_at"])
+                    created = True
+                else:
+                    return Response({
+                        "id": interest.pk,
+                        "status": interest.status,
+                        "created": False,
+                    })
+
+        _audit_profile_event(
+            request,
+            target,
+            "interest_sent",
+            "create",
+            "interest",
+            interest.pk,
+            resource_repr=f"Interest for {target.get_full_name() or target.username}",
+            changes={"status": {"from": previous_status, "to": Interest.STATUS_PENDING}},
+        )
+        return Response(
+            {"id": interest.pk, "status": interest.status, "created": True},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class MyInterestListView(generics.ListAPIView):
+    serializer_class = InterestRequestSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        direction = self.kwargs["direction"]
+        if direction == "received":
+            return Interest.objects.filter(
+                recipient=self.request.user,
+                status=Interest.STATUS_PENDING,
+            ).select_related("sender", "recipient")
+        if direction == "sent":
+            return Interest.objects.filter(
+                sender=self.request.user,
+                status__in=[
+                    Interest.STATUS_PENDING,
+                    Interest.STATUS_ACCEPTED,
+                    Interest.STATUS_IGNORED,
+                    Interest.STATUS_WITHDRAWN,
+                ],
+            ).select_related("sender", "recipient")
+        raise Http404("Unknown interest list.")
+
+
+class MyMutualMatchesView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        interests = Interest.objects.filter(status=Interest.STATUS_ACCEPTED).filter(
+            Q(sender=request.user) | Q(recipient=request.user)
+        ).select_related("sender", "recipient")
+        matches_by_id = {}
+        for interest in interests:
+            match = interest.recipient if interest.sender_id == request.user.pk else interest.sender
+            matches_by_id[match.pk] = match
+        serializer = UserSerializer(
+            list(matches_by_id.values()),
+            many=True,
+            context={"request": request},
+        )
+        return Response(serializer.data)
+
+
+class InterestResponseView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, interest_id):
+        action = request.data.get("action")
+        if action not in {"accept", "ignore"}:
+            return Response(
+                {"detail": "Action must be 'accept' or 'ignore'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        initial_interest = Interest.objects.filter(pk=interest_id).first()
+        if not initial_interest:
+            raise Http404("Interest request not found.")
+        if initial_interest.recipient_id != request.user.pk:
+            raise PermissionDenied("Only the recipient can respond to this request.")
+
+        sender_id = initial_interest.sender_id
+        recipient_id = initial_interest.recipient_id
+        related_interests = list(
+            Interest.objects.select_for_update()
+            .filter(
+                Q(sender_id=sender_id, recipient_id=recipient_id)
+                | Q(sender_id=recipient_id, recipient_id=sender_id)
+            )
+            .order_by("pk")
+        )
+        interest = next(
+            (item for item in related_interests if item.pk == interest_id),
+            None,
+        )
+        if not interest:
+            raise Http404("Interest request not found.")
+        if interest.status != Interest.STATUS_PENDING:
+            return Response(
+                {"detail": "This interest request has already been handled."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        now = timezone.now()
+        accepted = action == "accept"
+        interest.status = Interest.STATUS_ACCEPTED if accepted else Interest.STATUS_IGNORED
+        interest.responded_at = now
+        interest.save(update_fields=["status", "responded_at", "updated_at"])
+
+        if accepted:
+            reverse_interest = next(
+                (
+                    item
+                    for item in related_interests
+                    if item.sender_id == request.user.pk
+                    and item.recipient_id == interest.sender_id
+                    and item.status == Interest.STATUS_PENDING
+                ),
+                None,
+            )
+            if reverse_interest:
+                reverse_interest.status = Interest.STATUS_ACCEPTED
+                reverse_interest.responded_at = now
+                reverse_interest.save(update_fields=["status", "responded_at", "updated_at"])
+
+        event_type = "interest_accepted" if accepted else "interest_ignored"
+        _audit_profile_event(
+            request,
+            interest.sender,
+            event_type,
+            "update",
+            "interest",
+            interest.pk,
+            resource_repr=f"Interest from {interest.sender.get_full_name() or interest.sender.username}",
+            changes={"status": {"from": Interest.STATUS_PENDING, "to": interest.status}},
+        )
+        return Response({
+            "id": interest.pk,
+            "status": interest.status,
+            "mutual_match": accepted,
+        })
+
+
+class InterestWithdrawView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @transaction.atomic
+    def delete(self, request, interest_id):
+        interest = Interest.objects.select_for_update().filter(pk=interest_id).first()
+        if not interest:
+            raise Http404("Interest request not found.")
+        if interest.sender_id != request.user.pk:
+            raise PermissionDenied("Only the sender can withdraw this request.")
+        if interest.status not in {Interest.STATUS_PENDING, Interest.STATUS_IGNORED}:
+            return Response(
+                {"detail": "Only unanswered requests can be withdrawn."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        interest.status = Interest.STATUS_WITHDRAWN
+        interest.responded_at = timezone.now()
+        interest.save(update_fields=["status", "responded_at", "updated_at"])
+        _audit_profile_event(
+            request,
+            interest.recipient,
+            "interest_withdrawn",
+            "delete",
+            "interest",
+            interest.pk,
+            resource_repr=f"Interest for {interest.recipient.get_full_name() or interest.recipient.username}",
+            changes={"status": {"from": "pending", "to": Interest.STATUS_WITHDRAWN}},
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class AdminRenewalPendingView(generics.ListAPIView):
     """
     Lists all users whose visibility has expired (or is expiring within 7 days)
@@ -1202,10 +1700,15 @@ class AdminRenewUserView(APIView):
             )
 
         new_expiry = user.renew_visibility(days=days)
-        log_admin_action(request, 'update', 'renewal', user.pk,
-                         resource_repr=f'{user.username} ({user.email})',
-                         changes={'renewed_days': days, 'new_expiry': new_expiry.isoformat()},
-                         metadata={'participant': user.email or user.username, 'event_type': 'profile_renewed'})
+        _audit_profile_event(
+            request,
+            user,
+            "profile_renewed",
+            "update",
+            "renewal",
+            user.pk,
+            changes={"renewed_days": days, "new_expiry": new_expiry.isoformat()},
+        )
         return Response({
             "message": f"Visibility renewed for {days} days.",
             "new_expiry": new_expiry.isoformat(),
@@ -2314,7 +2817,10 @@ class AdminAuditLogSerializer(serializers.ModelSerializer):
         target_username = obj.metadata.get("target_username")
         if not target_name or not target_username:
             target_id = obj.metadata.get("target_user_id") or obj.resource_id
-            if obj.resource_type in {"profile", "contact", "shortlist"} and str(target_id).isdigit():
+            if obj.resource_type in {
+                "profile", "contact", "shortlist", "photo", "id_proof",
+                "interest", "verification", "renewal",
+            } and str(target_id).isdigit():
                 target = CustomUser.objects.filter(pk=target_id).only(
                     "first_name", "last_name", "username"
                 ).first()
@@ -2350,6 +2856,21 @@ class AdminAuditLogListView(generics.ListAPIView):
             "profile_renewed",
             "profile_shortlisted",
             "profile_unshortlisted",
+            "profile_edited_by_admin",
+            "profile_deleted",
+            "profile_photo_uploaded",
+            "profile_photo_deleted",
+            "profile_picture_changed",
+            "profile_photo_approved",
+            "profile_photo_rejected",
+            "profile_photo_moved_to_id_proof",
+            "id_proof_uploaded",
+            "id_proof_submitted",
+            "id_proof_deleted",
+            "interest_sent",
+            "interest_accepted",
+            "interest_ignored",
+            "interest_withdrawn",
         ]
         if scope != "all":
             queryset = queryset.filter(
@@ -2548,18 +3069,30 @@ class AdminPhotoModerateView(APIView):
         if action == 'approve':
             photo.moderation_status = 'approved'
             photo.save(update_fields=['moderation_status'])
-            log_admin_action(request, 'update', 'photo', photo.pk,
-                             resource_repr=f'photo {photo.pk} of user {photo.user_id}',
-                             changes={'moderation_status': 'approved'},
-                             metadata={'participant_id': photo.user_id})
+            _audit_profile_event(
+                request,
+                photo.user,
+                "profile_photo_approved",
+                "update",
+                "photo",
+                photo.pk,
+                resource_repr=f"Profile photo {photo.pk} approved",
+                changes={"moderation_status": "approved"},
+            )
             return Response({"message": "Photo approved successfully."})
         elif action == 'reject':
             photo.moderation_status = 'rejected'
             photo.save(update_fields=['moderation_status'])
-            log_admin_action(request, 'update', 'photo', photo.pk,
-                             resource_repr=f'photo {photo.pk} of user {photo.user_id}',
-                             changes={'moderation_status': 'rejected'},
-                             metadata={'participant_id': photo.user_id})
+            _audit_profile_event(
+                request,
+                photo.user,
+                "profile_photo_rejected",
+                "update",
+                "photo",
+                photo.pk,
+                resource_repr=f"Profile photo {photo.pk} rejected",
+                changes={"moderation_status": "rejected"},
+            )
             return Response({"message": "Photo rejected successfully."})
         else:
             return Response({"error": "Invalid action. Use 'approve' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)

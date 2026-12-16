@@ -283,6 +283,50 @@ class Shortlist(models.Model):
         return f"{self.user.username} shortlisted {self.shortlisted_user.username}"
 
 
+class Interest(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_ACCEPTED = "accepted"
+    STATUS_IGNORED = "ignored"
+    STATUS_WITHDRAWN = "withdrawn"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_ACCEPTED, "Accepted"),
+        (STATUS_IGNORED, "Ignored"),
+        (STATUS_WITHDRAWN, "Withdrawn"),
+    ]
+
+    sender = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="interests_sent",
+    )
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="interests_received",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    responded_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sender", "recipient"],
+                name="unique_interest_sender_recipient",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.sender.username} -> {self.recipient.username} ({self.status})"
+
+
 class Report(models.Model):
     """User reports for inappropriate content/behavior"""
     REPORT_TYPES = [

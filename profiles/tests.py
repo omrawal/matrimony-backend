@@ -16,6 +16,7 @@ from .models import (
     AdminUser,
     CustomUser,
     IDProof,
+    Interest,
     ProfileViewLog,
     Shortlist,
     UserPhoto,
@@ -89,9 +90,20 @@ class IDProofPersistenceTests(TestCase):
         )
         proof.refresh_from_db()
         self.assertTrue(proof.is_submitted)
+        profile_response = self.client.get("/api/me/")
+        self.assertEqual(profile_response.data["verification_status"], "pending")
         self.assertEqual(
             list(self.candidate.photos.values_list("image_url", flat=True)),
             ["/media/profiles/profile.jpg"],
+        )
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                metadata__event_type="id_proof_submitted",
+                resource_id=str(proof.pk),
+            ).exists()
+        )
+        self.assertTrue(
+            AdminAuditLog.objects.filter(metadata__event_type="profile_photo_uploaded").exists()
         )
 
     @patch(
@@ -123,6 +135,12 @@ class IDProofPersistenceTests(TestCase):
         self.assertEqual(proof.public_id, "matrimony_id_proofs/candidate-proof")
         self.assertEqual(proof.image_url, "")
         self.assertFalse(proof.is_submitted)
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                resource_id=str(proof.pk),
+                metadata__event_type="id_proof_uploaded",
+            ).exists()
+        )
 
     def test_dev_uploads_use_local_public_and_private_storage(self):
         with TemporaryDirectory() as media_root, TemporaryDirectory() as private_root:
@@ -305,6 +323,18 @@ class IDProofPersistenceTests(TestCase):
                 public_id="matrimony_id_proofs/moved-photo",
             ).exists()
         )
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                metadata__event_type="id_proof_uploaded",
+                metadata__target_user_id=self.candidate.pk,
+            ).exists()
+        )
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                metadata__event_type="profile_photo_moved_to_id_proof",
+                metadata__target_user_id=self.candidate.pk,
+            ).exists()
+        )
 
 
 class ProfileWorkflowTests(TestCase):
@@ -416,12 +446,47 @@ class ProfileWorkflowTests(TestCase):
 
         pending.moderation_status = "approved"
         pending.save(update_fields=["moderation_status"])
+        replacement = UserPhoto.objects.create(
+            user=self.owner,
+            image_url="https://example.com/approved-replacement.jpg",
+            public_id="approved-replacement",
+            moderation_status="approved",
+        )
         response = self.client.post(
             "/api/me/photos/set-profile/",
-            {"url": pending.image_url},
+            {"url": replacement.image_url},
             format="json",
         )
         self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                metadata__event_type="profile_picture_changed",
+                metadata__target_user_id=self.owner.pk,
+            ).exists()
+        )
+
+    def test_photo_completion_counts_are_actual_and_private_to_profile_owner(self):
+        self.owner.visibility_expires_at = timezone.now() + timedelta(days=180)
+        self.owner.save(update_fields=["visibility_expires_at"])
+        for index, photo_status in enumerate(("approved", "pending", "rejected"), start=1):
+            UserPhoto.objects.create(
+                user=self.owner,
+                image_url=f"https://example.com/photo-{index}.jpg",
+                public_id=f"photo-{index}",
+                moderation_status=photo_status,
+            )
+
+        self.client.force_authenticate(self.owner)
+        own_profile = self.client.get("/api/me/")
+        self.assertEqual(
+            own_profile.data["photo_summary"],
+            {"approved": 1, "pending": 1, "rejected": 1, "total": 3},
+        )
+
+        self.client.force_authenticate(self.viewer)
+        public_profile = self.client.get(f"/api/users/{self.owner.pk}/")
+        self.assertEqual(public_profile.status_code, 200)
+        self.assertNotIn("photo_summary", public_profile.data)
 
     def test_expired_profiles_are_not_available_to_members(self):
         self.owner.visibility_expires_at = timezone.now() - timedelta(days=1)
@@ -475,6 +540,17 @@ class ProfileWorkflowTests(TestCase):
             ).exists()
         )
 
+    def test_profile_deletion_is_audited_before_the_user_is_removed(self):
+        self.client.force_authenticate(self.viewer)
+        response = self.client.delete(f"/api/users/{self.viewer.pk}/")
+
+        self.assertEqual(response.status_code, 204)
+        deletion_log = AdminAuditLog.objects.get(
+            metadata__event_type="profile_deleted",
+        )
+        self.assertEqual(deletion_log.metadata["target_user_id"], self.viewer.pk)
+        self.assertEqual(deletion_log.metadata["target_name"], "Profile Viewer")
+
     def test_contact_views_are_logged_once_and_visible_in_admin_milestones(self):
         self.owner.visibility_expires_at = timezone.now() + timedelta(days=30)
         self.owner.save(update_fields=["visibility_expires_at"])
@@ -523,11 +599,16 @@ class ProfileWorkflowTests(TestCase):
         )
 
     def test_shortlist_add_and_remove_are_profile_milestones(self):
+        self.owner.visibility_expires_at = timezone.now() + timedelta(days=180)
+        self.owner.save(update_fields=["visibility_expires_at"])
         self.client.force_authenticate(self.viewer)
 
         added_response = self.client.post(f"/api/users/{self.owner.pk}/shortlist/")
         self.assertEqual(added_response.status_code, 200)
         self.assertEqual(added_response.data["status"], "added")
+        profile_response = self.client.get(f"/api/users/{self.owner.pk}/")
+        self.assertEqual(profile_response.status_code, 200)
+        self.assertTrue(profile_response.data["is_shortlisted"])
         added_log = AdminAuditLog.objects.get(
             resource_id=str(self.owner.pk),
             metadata__event_type="profile_shortlisted",
@@ -548,6 +629,8 @@ class ProfileWorkflowTests(TestCase):
                 metadata__event_type="profile_unshortlisted",
             ).exists()
         )
+        profile_response = self.client.get(f"/api/users/{self.owner.pk}/")
+        self.assertFalse(profile_response.data["is_shortlisted"])
 
     def test_legacy_shortlist_api_logs_appear_in_milestones(self):
         legacy_log = AdminAuditLog.objects.create(
@@ -633,6 +716,144 @@ class ProfileWorkflowTests(TestCase):
                 metadata__event_type="profile_visibility_changed",
             ).exists()
         )
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                resource_id=str(self.owner.pk),
+                metadata__event_type="profile_edited_by_admin",
+            ).exists()
+        )
+
+    def test_interest_acceptance_creates_mutual_match_and_audit_events(self):
+        now = timezone.now()
+        self.viewer.is_verified = True
+        self.viewer.visibility_expires_at = now + timedelta(days=180)
+        self.viewer.save(update_fields=["is_verified", "visibility_expires_at"])
+        self.owner.visibility_expires_at = now + timedelta(days=180)
+        self.owner.save(update_fields=["visibility_expires_at"])
+
+        self.client.force_authenticate(self.viewer)
+        sent = self.client.post(f"/api/users/{self.owner.pk}/interest/", {}, format="json")
+        self.assertEqual(sent.status_code, 201)
+        self.assertTrue(sent.data["created"])
+        sent_again = self.client.post(f"/api/users/{self.owner.pk}/interest/", {}, format="json")
+        self.assertEqual(sent_again.status_code, 200)
+        self.assertFalse(sent_again.data["created"])
+
+        self.client.force_authenticate(self.owner)
+        reverse_sent = self.client.post(
+            f"/api/users/{self.viewer.pk}/interest/",
+            {},
+            format="json",
+        )
+        self.assertEqual(reverse_sent.status_code, 201)
+        received = self.client.get("/api/me/interests/received/")
+        self.assertEqual(received.status_code, 200)
+        self.assertEqual(len(received.data), 1)
+        self.assertEqual(received.data[0]["sender_details"]["id"], self.viewer.pk)
+
+        accepted = self.client.post(
+            f"/api/interests/{sent.data['id']}/respond/",
+            {"action": "accept"},
+            format="json",
+        )
+        self.assertEqual(accepted.status_code, 200)
+        self.assertTrue(accepted.data["mutual_match"])
+        self.assertEqual(
+            Interest.objects.filter(status=Interest.STATUS_ACCEPTED).count(),
+            2,
+        )
+
+        for participant, counterpart in (
+            (self.owner, self.viewer),
+            (self.viewer, self.owner),
+        ):
+            self.client.force_authenticate(participant)
+            matches = self.client.get("/api/me/interests/matches/")
+            self.assertEqual(matches.status_code, 200)
+            self.assertEqual([match["id"] for match in matches.data], [counterpart.pk])
+
+        self.assertEqual(
+            AdminAuditLog.objects.filter(metadata__event_type="interest_sent").count(),
+            2,
+        )
+        accepted_log = AdminAuditLog.objects.get(metadata__event_type="interest_accepted")
+        self.assertEqual(accepted_log.metadata["target_user_id"], self.viewer.pk)
+        generic_log = AdminAuditLog.objects.create(
+            action="view",
+            resource_type="admin_users",
+            metadata={"method": "GET"},
+        )
+        view = AdminAuditLogListView()
+        view.request = SimpleNamespace(query_params={"scope": "milestones"})
+        milestone_logs = view.get_queryset()
+        self.assertIn(accepted_log, milestone_logs)
+        self.assertNotIn(generic_log, milestone_logs)
+
+    def test_ignored_interest_can_be_resent_and_is_audited(self):
+        now = timezone.now()
+        self.viewer.is_verified = True
+        self.viewer.visibility_expires_at = now + timedelta(days=180)
+        self.viewer.save(update_fields=["is_verified", "visibility_expires_at"])
+        self.owner.visibility_expires_at = now + timedelta(days=180)
+        self.owner.save(update_fields=["visibility_expires_at"])
+
+        self.client.force_authenticate(self.owner)
+        sent = self.client.post(f"/api/users/{self.viewer.pk}/interest/", {}, format="json")
+        self.assertEqual(sent.status_code, 201)
+
+        self.client.force_authenticate(self.viewer)
+        ignored = self.client.post(
+            f"/api/interests/{sent.data['id']}/respond/",
+            {"action": "ignore"},
+            format="json",
+        )
+        self.assertEqual(ignored.status_code, 200)
+        self.assertEqual(ignored.data["status"], Interest.STATUS_IGNORED)
+        self.assertEqual(self.client.get("/api/me/interests/received/").data, [])
+
+        self.client.force_authenticate(self.owner)
+        sent_list = self.client.get("/api/me/interests/sent/")
+        self.assertEqual(sent_list.status_code, 200)
+        self.assertEqual(sent_list.data[0]["status"], Interest.STATUS_IGNORED)
+        state = self.client.get(f"/api/users/{self.viewer.pk}/interest/")
+        self.assertEqual(state.data["status"], Interest.STATUS_IGNORED)
+
+        resent = self.client.post(f"/api/users/{self.viewer.pk}/interest/", {}, format="json")
+        self.assertEqual(resent.status_code, 201)
+        self.assertTrue(resent.data["created"])
+        self.assertEqual(
+            Interest.objects.get(sender=self.owner, recipient=self.viewer).status,
+            Interest.STATUS_PENDING,
+        )
+        self.assertEqual(AdminAuditLog.objects.filter(metadata__event_type="interest_sent").count(), 2)
+        self.assertTrue(
+            AdminAuditLog.objects.filter(metadata__event_type="interest_ignored").exists()
+        )
+
+    def test_withdrawing_interest_removes_it_from_recipient_inbox_and_is_audited(self):
+        now = timezone.now()
+        self.viewer.is_verified = True
+        self.viewer.visibility_expires_at = now + timedelta(days=180)
+        self.viewer.save(update_fields=["is_verified", "visibility_expires_at"])
+        self.owner.visibility_expires_at = now + timedelta(days=180)
+        self.owner.save(update_fields=["visibility_expires_at"])
+
+        self.client.force_authenticate(self.viewer)
+        sent = self.client.post(f"/api/users/{self.owner.pk}/interest/", {}, format="json")
+        self.assertEqual(sent.status_code, 201)
+
+        withdrawn = self.client.delete(f"/api/interests/{sent.data['id']}/")
+        self.assertEqual(withdrawn.status_code, 204)
+        self.assertEqual(
+            Interest.objects.get(pk=sent.data["id"]).status,
+            Interest.STATUS_WITHDRAWN,
+        )
+
+        self.client.force_authenticate(self.owner)
+        self.assertEqual(self.client.get("/api/me/interests/received/").data, [])
+        self.assertTrue(
+            AdminAuditLog.objects.filter(metadata__event_type="interest_withdrawn").exists()
+        )
 
     def test_admin_renewal_defaults_to_180_days_and_is_audited(self):
         admin = CustomUser.objects.create_user(
@@ -701,6 +922,12 @@ class ProfileWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 200)
         photo.refresh_from_db()
         self.assertEqual(photo.moderation_status, "approved")
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                resource_id=str(photo.pk),
+                metadata__event_type="profile_photo_approved",
+            ).exists()
+        )
 
         response = self.client.get("/api/admin/photos/pending/?status=approved")
         self.assertEqual(response.status_code, 200)
@@ -769,6 +996,18 @@ class ProfileWorkflowTests(TestCase):
         self.assertTrue(candidate.is_verified)
         self.assertEqual(selected.moderation_status, "approved")
         self.assertFalse(UserPhoto.objects.filter(pk=unselected.pk).exists())
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                resource_id=str(selected.pk),
+                metadata__event_type="profile_photo_approved",
+            ).exists()
+        )
+        self.assertTrue(
+            AdminAuditLog.objects.filter(
+                resource_id=str(unselected.pk),
+                metadata__event_type="profile_photo_rejected",
+            ).exists()
+        )
         self.assertTrue(
             IDProof.objects.filter(
                 user=candidate,
