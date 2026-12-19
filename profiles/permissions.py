@@ -1,17 +1,39 @@
 from rest_framework import permissions
 from django.utils import timezone
+from django.db.models import Q
 from datetime import timedelta
+
+
+def user_has_admin_permission(user, *perms):
+    if not (
+        user
+        and user.is_authenticated
+        and user.is_active
+    ):
+        return False
+    if user.is_superuser:
+        return True
+
+    try:
+        admin_profile = user.admin_profile_rel
+    except AttributeError:
+        return False
+    return admin_profile.is_active and admin_profile.has_any_permission(perms)
 
 
 class IsAdminUser(permissions.BasePermission):
     """Check if user is an authenticated admin user"""
     def has_permission(self, request, view):
-        return (
-            request.user and 
-            request.user.is_authenticated and 
-            hasattr(request.user, 'admin_profile_rel') and
-            request.user.admin_profile_rel.is_active
-        )
+        user = request.user
+        if not user or not user.is_authenticated or not user.is_active:
+            return False
+        if user.is_superuser:
+            return True
+
+        try:
+            return user.admin_profile_rel.is_active
+        except AttributeError:
+            return False
 
 
 class HasAdminPermission(permissions.BasePermission):
@@ -20,18 +42,23 @@ class HasAdminPermission(permissions.BasePermission):
     required_permissions = []
     
     def has_permission(self, request, view):
-        if not (request.user and request.user.is_authenticated):
-            return False
-        
-        try:
-            admin_profile = request.user.admin_profile_rel
-        except AttributeError:
-            return False
+        return user_has_admin_permission(
+            request.user,
+            *self.get_required_permissions(request, view),
+        )
 
-        if not admin_profile.is_active:
-            return False
+    def get_required_permissions(self, request, view):
+        return self.required_permissions
 
-        return admin_profile.has_any_permission(self.required_permissions)
+
+class VerificationActionPermission(HasAdminPermission):
+    def get_required_permissions(self, request, view):
+        action_permissions = {
+            "approve": "verifications.approve",
+            "reject": "verifications.reject",
+        }
+        permission = action_permissions.get(request.data.get("action"))
+        return [permission] if permission else []
 
 
 def has_admin_permission(*perms):
@@ -61,7 +88,11 @@ class AdminAuthenticationBackend:
         
         # Try email first (for superusers and admins with email)
         try:
-            user = User.objects.get(email__iexact=username, is_admin_user=True)
+            user = User.objects.get(
+                Q(email__iexact=username)
+                & Q(is_active=True)
+                & (Q(is_admin_user=True) | Q(is_superuser=True))
+            )
         except User.DoesNotExist:
             pass
         
@@ -94,11 +125,14 @@ class AdminAuthenticationBackend:
         if not user:
             return None
 
-        # Check admin profile exists and is active
+        if not user.is_active:
+            return None
+
+        # Django-created superusers do not have an AdminUser profile.
         try:
             admin_profile = user.admin_profile_rel
         except AttributeError:
-            return None
+            return user if user.is_superuser and user.check_password(password) else None
 
         if not admin_profile.is_active:
             return None

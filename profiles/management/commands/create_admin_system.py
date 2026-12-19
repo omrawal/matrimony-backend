@@ -10,7 +10,7 @@ DEFAULT_PERMISSIONS = {
         "analytics.*", "admin_users.*", "admin_groups.*", "settings.*", "audit_logs.*"
     ],
     "Profile Managers": [
-        "users.view", "users.edit", "users.verify", "users.renew", "users.hide",
+        "users.view", "users.edit", "users.create", "users.verify", "users.renew", "users.hide",
         "photos.view", "photos.approve", "photos.delete", "photos.set_profile",
         "verifications.view", "verifications.approve", "verifications.reject", "verifications.bulk",
         "renewals.view", "renewals.approve", "renewals.reject", "renewals.bulk",
@@ -19,6 +19,20 @@ DEFAULT_PERMISSIONS = {
         "photos.view", "photos.approve", "photos.delete",
         "reports.view", "reports.resolve", "reports.dismiss",
         "verifications.view", "verifications.approve",
+    ],
+    "Profile Approvers": [
+        "users.view", "verifications.view", "verifications.approve", "verifications.reject",
+    ],
+    "Photo Approvers": [
+        "users.view", "photos.view", "photos.approve",
+    ],
+    "Staff Managers": [
+        "admin_users.view", "admin_users.create", "admin_users.edit",
+        "admin_users.delete", "admin_users.assign_group", "admin_users.reset_password",
+    ],
+    "Group Managers": [
+        "admin_groups.view", "admin_groups.create", "admin_groups.edit",
+        "admin_groups.delete", "admin_groups.clone",
     ],
     "Viewers": [
         "users.view", "photos.view", "verifications.view", "renewals.view",
@@ -49,6 +63,26 @@ DEFAULT_GROUPS = [
     {
         "name": "Moderators",
         "description": "Content moderation - photos, reports, verifications",
+        "is_system_group": True,
+    },
+    {
+        "name": "Profile Approvers",
+        "description": "Review and approve or reject profile verifications",
+        "is_system_group": True,
+    },
+    {
+        "name": "Photo Approvers",
+        "description": "Review and approve or reject profile photos",
+        "is_system_group": True,
+    },
+    {
+        "name": "Staff Managers",
+        "description": "Create, edit, assign groups, and manage staff accounts",
+        "is_system_group": True,
+    },
+    {
+        "name": "Group Managers",
+        "description": "Create and manage non-superuser permission groups",
         "is_system_group": True,
     },
     {

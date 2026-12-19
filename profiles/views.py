@@ -34,7 +34,14 @@ from .serializers import (
     admin_id_proof_links,
     InterestRequestSerializer,
 )
-from .permissions import IsAdminUser as IsAdminUserPerm, HasAdminPermission, has_admin_permission, IsSuperUser
+from .permissions import (
+    IsAdminUser as IsAdminUserPerm,
+    HasAdminPermission,
+    VerificationActionPermission,
+    has_admin_permission,
+    IsSuperUser,
+    user_has_admin_permission,
+)
 from .audit import log_admin_action, log_participant_action
 from .id_proofs import cloudinary_public_id
 from .media_storage import (
@@ -124,11 +131,17 @@ def _audit_profile_event(
     )
 
 
+def _deactivate_account(user):
+    user.is_active = False
+    user.save(update_fields=["is_active"])
+    Token.objects.filter(user=user).delete()
+
+
 class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
 
     def get_queryset(self):
-        queryset = CustomUser.objects.exclude(
+        queryset = CustomUser.objects.filter(is_active=True).exclude(
             is_verified=True, is_hidden=False, is_superuser=True)
         user = self.request.user
 
@@ -180,13 +193,26 @@ class UserList(generics.ListCreateAPIView):
         return queryset
 
 class UserDetail(generics.RetrieveUpdateDestroyAPIView):
-    queryset = CustomUser.objects.exclude(is_superuser=True)
+    queryset = CustomUser.objects.filter(is_active=True).exclude(is_superuser=True)
     serializer_class = UserSerializer
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "profile_detail"
 
     def get_object(self):
         instance = super().get_object()
         user = self.request.user
+        is_other_user = instance.pk != user.pk
+        if is_other_user and (user.is_admin_user or user.is_staff or user.is_superuser):
+            required_permission = {
+                "GET": "users.view",
+                "PUT": "users.edit",
+                "PATCH": "users.edit",
+                "DELETE": "users.delete",
+            }.get(self.request.method)
+            if required_permission and not user_has_admin_permission(user, required_permission):
+                raise PermissionDenied(
+                    f"You do not have permission to perform this action ({required_permission})."
+                )
         if (
             self.request.method in {"PUT", "PATCH", "DELETE"}
             and instance.pk != user.pk
@@ -249,12 +275,12 @@ class UserDetail(generics.RetrieveUpdateDestroyAPIView):
         _audit_profile_event(
             self.request,
             instance,
-            "profile_deleted",
-            "delete",
+            "profile_deactivated",
+            "update",
             "profile",
             instance.pk,
         )
-        super().perform_destroy(instance)
+        _deactivate_account(instance)
 
 
 # New API endpoint view to read logs belonging to current user
@@ -264,7 +290,10 @@ class VisitorHistoryList(generics.ListAPIView):
 
     def get_queryset(self):
         # Fetch views received by the logged in host
-        return ProfileViewLog.objects.filter(host=self.request.user)
+        return ProfileViewLog.objects.filter(
+            host=self.request.user,
+            visitor__is_active=True,
+        )
 
 
 class CurrentUserView(generics.RetrieveUpdateAPIView):
@@ -288,6 +317,8 @@ class CurrentUserView(generics.RetrieveUpdateAPIView):
 
 
 class UserLoginView(generics.GenericAPIView):
+    throttle_scope = "login"
+
     def post(self, request, *args, **kwargs):
         # Accept both username and email for login
         username = request.data.get("username") or request.data.get("email")
@@ -339,6 +370,7 @@ class UserLogoutView(generics.GenericAPIView):
 
 class CloudinarySignatureView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "media_signature"
 
     def get(self, request):
         if settings.MEDIA_STORAGE == "local":
@@ -372,6 +404,7 @@ class CloudinarySignatureView(APIView):
 
 class CloudinaryUploadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "media_upload"
 
     def get_permissions(self):
         if self.request.data.get("purpose") == "id_proof" and self.request.data.get("user_id"):
@@ -453,10 +486,13 @@ class CloudinaryUploadView(APIView):
 
 
 class AdminIDProofImageView(APIView):
-    permission_classes = [IsAdminUserPerm]
+    permission_classes = [has_admin_permission("verifications.view")]
+    throttle_scope = "media_private_read"
 
     def get(self, request, proof_id):
         proof = generics.get_object_or_404(IDProof, pk=proof_id)
+        if not proof.user.is_active:
+            raise Http404("ID proof not found.")
         if not proof.public_id:
             return Response(
                 {"error": "This ID proof still needs private-storage migration."},
@@ -513,6 +549,7 @@ class AdminIDProofImageView(APIView):
 
 class CompleteOnboardingView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "onboarding"
 
     def post(self, request):
         user = request.user
@@ -662,8 +699,19 @@ class AdminPendingUserSerializer(serializers.ModelSerializer):
     class Meta:
         model = CustomUser
         fields = [
-            "id", "username", "email", "full_name", "gender", "created_at",
-            "id_proofs", "profile_photos",
+            "id", "username", "email", "first_name", "last_name", "full_name",
+            "phone_number", "date_of_birth", "gender", "height", "weight",
+            "complexion", "education", "profession", "cast", "location",
+            "preferences", "bio", "pref_age_min", "pref_age_max",
+            "pref_location", "pref_cast", "time_of_birth", "place_of_birth",
+            "astrology", "diet", "drink", "mother_name", "father_name",
+            "mother_occupation", "father_occupation", "siblings", "family_type",
+            "family_values", "family_location", "mother_tongue", "body_type",
+            "marital_status", "manglik", "shani", "address", "mother_contact",
+            "father_contact", "created_at", "id_proofs", "profile_photos",
+        ]
+        read_only_fields = [
+            "id", "username", "full_name", "created_at", "id_proofs", "profile_photos"
         ]
 
     def get_full_name(self, obj):
@@ -683,12 +731,13 @@ class AdminPendingUserSerializer(serializers.ModelSerializer):
 
 # View 1: List all pending users
 class PendingVerificationListView(generics.ListAPIView):
-    permission_classes = [IsAdminUserPerm]  # ONLY admin users with profile can access
+    permission_classes = [has_admin_permission("verifications.view")]
     serializer_class = AdminPendingUserSerializer
 
     def get_queryset(self):
         # Fetch users who are NOT verified, but HAVE uploaded ID proofs
         return CustomUser.objects.filter(
+            is_active=True,
             is_verified=False,
             id_proofs__is_submitted=True,
         ).distinct()
@@ -696,12 +745,17 @@ class PendingVerificationListView(generics.ListAPIView):
 
 # View 2: Approve or Reject a user
 class AdminVerifyUserView(APIView):
-    permission_classes = [IsAdminUserPerm]
+    permission_classes = [VerificationActionPermission]
 
     def post(self, request, user_id):
         try:
-            user = CustomUser.objects.get(id=user_id)
+            user = CustomUser.objects.get(id=user_id, is_active=True)
             action = request.data.get("action")  # 'approve' or 'reject'
+            if action not in {"approve", "reject"}:
+                return Response(
+                    {"error": "Action must be 'approve' or 'reject'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             if user.is_verified:
                 return Response(
                     {"error": "Profile is already approved. Review new photos in photo moderation."},
@@ -730,6 +784,31 @@ class AdminVerifyUserView(APIView):
                     return Response(
                         {"error": "Selected photos must be pending photos on this profile."},
                         status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                profile_serializer = UserSerializer(
+                    user,
+                    data={
+                        key: value
+                        for key, value in request.data.items()
+                        if key not in {"action", "approved_photos"}
+                    },
+                    partial=True,
+                    context={"request": request},
+                )
+                if not profile_serializer.is_valid():
+                    return Response(profile_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                edited_fields = sorted(profile_serializer.validated_data)
+                if edited_fields:
+                    profile_serializer.save()
+                    _audit_profile_event(
+                        request,
+                        user,
+                        "profile_edited_by_admin",
+                        "update",
+                        "profile",
+                        user.pk,
+                        changes={"fields": edited_fields},
                     )
 
                 # 2. Delete any UserPhoto where the URL is NOT in the approved list
@@ -938,17 +1017,60 @@ class AdminUserManagementView(APIView):
     permission_classes = [IsAdminUserPerm]
 
     def get(self, request):
-        # Fetch all verified users (both hidden and visible)
-        users = CustomUser.objects.filter(
-            is_verified=True, is_superuser=False
-        ).order_by("-date_joined")
+        user_filters = {
+            "is_verified": True,
+            "is_admin_user": False,
+            "is_staff": False,
+            "is_superuser": False,
+        }
+        if request.query_params.get("include_inactive") != "true":
+            user_filters["is_active"] = True
+        users = CustomUser.objects.filter(**user_filters).order_by("-date_joined")
         serializer = UserSerializer(users, many=True, context={"request": request})
-        return Response(serializer.data)
+        user_data = serializer.data
+        if not user_has_admin_permission(request.user, "users.view_contact"):
+            for user in user_data:
+                for field in ("email", "phone_number", "address", "mother_contact", "father_contact"):
+                    user.pop(field, None)
+        if not user_has_admin_permission(request.user, "verifications.view"):
+            for user in user_data:
+                user.pop("id_proofs", None)
+        return Response(user_data)
+
+    def get_permissions(self):
+        required_permissions = {
+            "GET": "users.view",
+            "PATCH": "users.edit",
+            "DELETE": "users.delete",
+        }
+        permission = required_permissions.get(self.request.method)
+        if permission:
+            return [has_admin_permission(permission)()]
+        return [IsAdminUserPerm()]
 
     def patch(self, request, user_id):
         # Allow admin to update any text details or toggle 'is_hidden'
+        contact_fields = {
+            "email",
+            "phone_number",
+            "address",
+            "mother_contact",
+            "father_contact",
+        }
+        if contact_fields.intersection(request.data) and not user_has_admin_permission(
+            request.user, "users.view_contact"
+        ):
+            raise PermissionDenied(
+                "The users.view_contact permission is required to edit contact details."
+            )
         try:
-            user = CustomUser.objects.get(id=user_id)
+            user = CustomUser.objects.get(
+                id=user_id,
+                is_active=True,
+                is_admin_user=False,
+                is_staff=False,
+                is_superuser=False,
+            )
             serializer = UserSerializer(
                 user, data=request.data, partial=True, context={"request": request}
             )
@@ -983,13 +1105,51 @@ class AdminUserManagementView(APIView):
                 {"error": "User not found."}, status=status.HTTP_404_NOT_FOUND
             )
 
+    def delete(self, request, user_id):
+        user = CustomUser.objects.filter(
+            id=user_id,
+            is_active=True,
+            is_admin_user=False,
+            is_staff=False,
+            is_superuser=False,
+        ).first()
+        if not user:
+            return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+        _deactivate_account(user)
+        _audit_profile_event(
+            request, user, "profile_deactivated", "update", "profile", user.pk
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminRestoreUserView(APIView):
+    permission_classes = [has_admin_permission("users.delete")]
+
+    def post(self, request, user_id):
+        user = CustomUser.objects.filter(
+            id=user_id,
+            is_active=False,
+            is_verified=True,
+            is_admin_user=False,
+            is_staff=False,
+            is_superuser=False,
+        ).first()
+        if not user:
+            return Response({"error": "Inactive user not found."}, status=status.HTTP_404_NOT_FOUND)
+        user.is_active = True
+        user.save(update_fields=["is_active"])
+        _audit_profile_event(
+            request, user, "profile_reactivated", "update", "profile", user.pk
+        )
+        return Response({"message": "User account reactivated."})
+
 
 class AdminManageUserPhotosView(APIView):
     permission_classes = [IsAdminUserPerm]
 
     def post(self, request, user_id, action):
         try:
-            user = CustomUser.objects.get(id=user_id)
+            user = CustomUser.objects.get(id=user_id, is_active=True)
             url = request.data.get("url")
 
             # --- ID PROOF ACTIONS ---
@@ -1225,6 +1385,7 @@ class AdminManageUserPhotosView(APIView):
 
 class ViewContactDetailsAPI(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "contact_view"
 
     def get(self, request, user_id):
         viewer = request.user
@@ -1232,13 +1393,20 @@ class ViewContactDetailsAPI(APIView):
 
         # 1. Check if the user is trying to view themselves
         if viewer.id == user_id:
-            user = CustomUser.objects.get(id=user_id)
+            user = CustomUser.objects.get(id=user_id, is_active=True)
             return Response(UserContactDetailsSerializer(user).data)
 
         try:
-            target = CustomUser.objects.get(id=user_id)
+            target = CustomUser.objects.get(id=user_id, is_active=True)
         except CustomUser.DoesNotExist:
             return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if (
+            viewer.id != target.id
+            and (viewer.is_admin_user or viewer.is_staff or viewer.is_superuser)
+            and not user_has_admin_permission(viewer, "users.view_contact")
+        ):
+            raise PermissionDenied("You do not have permission to view contact details.")
 
         if (
             not (viewer.is_admin_user or viewer.is_staff or viewer.is_superuser)
@@ -1287,7 +1455,7 @@ class ViewContactDetailsAPI(APIView):
 
         # 5. Return the sensitive data
         try:
-            user = CustomUser.objects.get(id=user_id)
+            user = CustomUser.objects.get(id=user_id, is_active=True)
             serializer = UserContactDetailsSerializer(user)
             return Response(serializer.data)
         except CustomUser.DoesNotExist:
@@ -1298,12 +1466,16 @@ class ViewContactDetailsAPI(APIView):
 
 class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
+    throttle_scope = "profile_search"
 
     def get_queryset(self):
         # Base: Only show verified, active, non-expired users
         now = timezone.now()
         queryset = CustomUser.objects.filter(
-            is_verified=True, is_hidden=False, is_superuser=False
+            is_active=True,
+            is_verified=True,
+            is_hidden=False,
+            is_superuser=False,
         ).filter(visibility_expires_at__gte=now)
         user = self.request.user
 
@@ -1350,7 +1522,7 @@ class ToggleShortlistAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, user_id):
-        target_user = generics.get_object_or_404(CustomUser, id=user_id)
+        target_user = generics.get_object_or_404(CustomUser, id=user_id, is_active=True)
         if target_user == request.user:
             return Response({"error": "Cannot shortlist yourself."}, status=status.HTTP_400_BAD_REQUEST)
         if (
@@ -1410,6 +1582,7 @@ class ShortlistedUsersAPIView(generics.ListAPIView):
         shortlisted_ids = Shortlist.objects.filter(user=self.request.user).values_list('shortlisted_user_id', flat=True)
         return CustomUser.objects.filter(
             id__in=shortlisted_ids,
+            is_active=True,
             is_verified=True,
             is_hidden=False,
             visibility_expires_at__gte=timezone.now(),
@@ -1427,6 +1600,7 @@ def _interest_target(request, user_id):
 
     target = CustomUser.objects.filter(
         pk=user_id,
+        is_active=True,
         is_verified=True,
         is_hidden=False,
         is_superuser=False,
@@ -1503,11 +1677,13 @@ class MyInterestListView(generics.ListAPIView):
         if direction == "received":
             return Interest.objects.filter(
                 recipient=self.request.user,
+                sender__is_active=True,
                 status=Interest.STATUS_PENDING,
             ).select_related("sender", "recipient")
         if direction == "sent":
             return Interest.objects.filter(
                 sender=self.request.user,
+                recipient__is_active=True,
                 status__in=[
                     Interest.STATUS_PENDING,
                     Interest.STATUS_ACCEPTED,
@@ -1522,7 +1698,11 @@ class MyMutualMatchesView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        interests = Interest.objects.filter(status=Interest.STATUS_ACCEPTED).filter(
+        interests = Interest.objects.filter(
+            status=Interest.STATUS_ACCEPTED,
+            sender__is_active=True,
+            recipient__is_active=True,
+        ).filter(
             Q(sender=request.user) | Q(recipient=request.user)
         ).select_related("sender", "recipient")
         matches_by_id = {}
@@ -1664,6 +1844,7 @@ class AdminRenewalPendingView(generics.ListAPIView):
         # 1. Verified but expired (or expiring within 7 days), OR
         # 2. Flagged as renewal_pending
         return CustomUser.objects.filter(
+            is_active=True,
             is_verified=True,
             is_superuser=False,
         ).filter(
@@ -1681,7 +1862,7 @@ class AdminRenewUserView(APIView):
 
     def post(self, request, user_id):
         try:
-            user = CustomUser.objects.get(id=user_id, is_superuser=False)
+            user = CustomUser.objects.get(id=user_id, is_active=True, is_superuser=False)
         except CustomUser.DoesNotExist:
             return Response(
                 {"error": "User not found."},
@@ -1724,7 +1905,7 @@ class AdminCreateUserView(APIView):
     Admin-created profiles are auto-verified and skip the approval workflow,
     and get a 180-day visibility window (handled in CustomUser.save()).
     """
-    permission_classes = [IsAdminUserPerm]
+    permission_classes = [has_admin_permission("users.create")]
 
     def post(self, request):
         data = request.data
@@ -1822,7 +2003,8 @@ class AdminExportPdfView(APIView):
       ids   - comma-separated user ids, e.g. ?ids=1,2,3
               (defaults to all non-superuser users)
     """
-    permission_classes = [IsAdminUserPerm]
+    permission_classes = [has_admin_permission("users.export")]
+    throttle_scope = "admin_export"
 
     def _fetch_image(self, url, width, height):
         """Download and crop/fit a remote image into a BytesIO. Returns None on failure."""
@@ -1879,7 +2061,7 @@ class AdminExportPdfView(APIView):
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
         # Build queryset
-        users = CustomUser.objects.filter(is_superuser=False).order_by("pk")
+        users = CustomUser.objects.filter(is_active=True, is_superuser=False).order_by("pk")
         ids_param = request.query_params.get("ids")
         if ids_param:
             ids = [i.strip() for i in ids_param.split(",") if i.strip()]
@@ -2141,7 +2323,7 @@ class AdminGroupSerializer(serializers.ModelSerializer):
     class Meta:
         model = AdminGroup
         fields = ['id', 'name', 'description', 'permissions', 'is_system_group', 'admin_count', 'created_at', 'updated_at']
-        read_only_fields = ['id', 'created_at', 'updated_at', 'admin_count']
+        read_only_fields = ['id', 'is_system_group', 'created_at', 'updated_at', 'admin_count']
     
     def get_admin_count(self, obj):
         return obj.admin_users.count()
@@ -2150,13 +2332,38 @@ class AdminGroupSerializer(serializers.ModelSerializer):
 class AdminGroupListCreateView(generics.ListCreateAPIView):
     queryset = AdminGroup.objects.all()
     serializer_class = AdminGroupSerializer
-    permission_classes = [has_admin_permission('admin_groups.view', 'admin_groups.create')]
+
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [has_admin_permission("admin_groups.view", "admin_users.assign_group")()]
+        required_permission = {
+            "POST": "admin_groups.create",
+        }.get(self.request.method)
+        if required_permission:
+            return [has_admin_permission(required_permission)()]
+        return [IsAdminUserPerm()]
 
 
 class AdminGroupDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = AdminGroup.objects.all()
     serializer_class = AdminGroupSerializer
-    permission_classes = [has_admin_permission('admin_groups.view', 'admin_groups.edit', 'admin_groups.delete')]
+
+    def get_permissions(self):
+        required_permission = {
+            "GET": "admin_groups.view",
+            "PUT": "admin_groups.edit",
+            "PATCH": "admin_groups.edit",
+            "DELETE": "admin_groups.delete",
+        }.get(self.request.method)
+        if required_permission:
+            return [has_admin_permission(required_permission)()]
+        return [IsAdminUserPerm()]
+
+    def perform_update(self, serializer):
+        group = serializer.instance
+        if group.is_system_group and group.name == "Super Admins":
+            raise PermissionDenied("The Super Admins group cannot be edited.")
+        serializer.save()
     
     def destroy(self, request, *args, **kwargs):
         group = self.get_object()
@@ -2169,13 +2376,16 @@ class AdminGroupDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 
 class AdminGroupCloneView(APIView):
-    permission_classes = [IsSuperUser]
+    permission_classes = [has_admin_permission("admin_groups.clone")]
     
     def post(self, request, pk):
         try:
             group = AdminGroup.objects.get(pk=pk)
         except AdminGroup.DoesNotExist:
             return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if group.is_system_group and group.name == "Super Admins":
+            raise PermissionDenied("The Super Admins group cannot be cloned.")
         
         new_name = request.data.get('name', f"{group.name} (Copy)")
         new_group = AdminGroup.objects.create(
@@ -2190,7 +2400,7 @@ class AdminGroupCloneView(APIView):
 
 
 class AdminPermissionListView(APIView):
-    permission_classes = [IsSuperUser]
+    permission_classes = [has_admin_permission("admin_groups.view")]
     
     def get(self, request):
         permissions_list = [
@@ -2198,6 +2408,7 @@ class AdminPermissionListView(APIView):
             {"category": "users", "permission": "users.view", "description": "View user profiles"},
             {"category": "users", "permission": "users.view_contact", "description": "View contact details (phone, email)"},
             {"category": "users", "permission": "users.edit", "description": "Edit user profile fields"},
+            {"category": "users", "permission": "users.create", "description": "Create user profiles"},
             {"category": "users", "permission": "users.delete", "description": "Delete user accounts"},
             {"category": "users", "permission": "users.verify", "description": "Verify/unverify users"},
             {"category": "users", "permission": "users.renew", "description": "Renew profile visibility"},
@@ -2271,9 +2482,21 @@ class AdminUserSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at', 'email', 'username', 'first_name', 'last_name', 'is_superuser'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at', 'last_login_ip', 'failed_login_attempts', 'locked_until', 'is_superuser']
+
+    def validate_group_ids(self, value):
+        if len(set(value)) != len(value):
+            raise serializers.ValidationError("Group IDs must be unique.")
+
+        groups = AdminGroup.objects.filter(pk__in=value)
+        if groups.count() != len(value):
+            raise serializers.ValidationError("One or more selected groups do not exist.")
+        if groups.filter(name__iexact="Super Admins", is_system_group=True).exists():
+            raise serializers.ValidationError("Staff users cannot be assigned to the Super Admins group.")
+        return value
     
     def update(self, instance, validated_data):
         user_data = {}
+        group_ids = validated_data.pop("group_ids", None)
         # Extract user fields
         if 'user' in validated_data:
             user_data = validated_data.pop('user')
@@ -2294,14 +2517,40 @@ class AdminUserSerializer(serializers.ModelSerializer):
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
+
+        if group_ids is not None:
+            instance.groups.set(AdminGroup.objects.filter(pk__in=group_ids))
+
+        if "is_active" in validated_data:
+            instance.user.is_active = instance.is_active
+            instance.user.save(update_fields=["is_active"])
+            if not instance.is_active:
+                Token.objects.filter(user=instance.user).delete()
         
         return instance
 
 
+def _admin_user_update_permissions(request):
+    provided_fields = set(request.data)
+    required_permissions = []
+    if "group_ids" in provided_fields:
+        required_permissions.append("admin_users.assign_group")
+    if provided_fields - {"group_ids"} or not required_permissions:
+        required_permissions.append("admin_users.edit")
+    return [has_admin_permission(permission)() for permission in required_permissions]
+
+
 class AdminUserListCreateView(generics.ListCreateAPIView):
-    queryset = AdminUser.objects.select_related('user').prefetch_related('groups')
     serializer_class = AdminUserSerializer
     permission_classes = [has_admin_permission('admin_users.view', 'admin_users.create')]
+
+    def get_queryset(self):
+        users = AdminUser.objects.select_related('user').prefetch_related('groups').filter(
+            user__is_superuser=False
+        )
+        if self.request.query_params.get("include_inactive") != "true":
+            users = users.filter(user__is_active=True, is_active=True)
+        return users
     
     def get_permissions(self):
         if self.request.method == 'POST':
@@ -2310,16 +2559,67 @@ class AdminUserListCreateView(generics.ListCreateAPIView):
 
 
 class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = AdminUser.objects.select_related('user').prefetch_related('groups')
+    queryset = AdminUser.objects.select_related('user').prefetch_related('groups').filter(
+        user__is_superuser=False
+    )
     serializer_class = AdminUserSerializer
     permission_classes = [has_admin_permission('admin_users.view', 'admin_users.edit', 'admin_users.delete')]
     
     def get_permissions(self):
         if self.request.method in ['PUT', 'PATCH']:
-            return [has_admin_permission('admin_users.edit')()]
+            return _admin_user_update_permissions(self.request)
         elif self.request.method == 'DELETE':
             return [has_admin_permission('admin_users.delete')()]
         return [has_admin_permission('admin_users.view')()]
+
+    def get_queryset(self):
+        users = AdminUser.objects.select_related('user').prefetch_related('groups')
+        if self.request.method != "POST" and self.request.query_params.get("include_inactive") != "true":
+            users = users.filter(user__is_active=True, is_active=True)
+        return users
+
+    def destroy(self, request, *args, **kwargs):
+        admin_user = self.get_object()
+        if admin_user.user.is_superuser:
+            return Response(
+                {"error": "Cannot deactivate superuser accounts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        _deactivate_account(admin_user.user)
+        admin_user.is_active = False
+        admin_user.save(update_fields=["is_active"])
+        log_admin_action(
+            request,
+            "admin_user_deactivated",
+            "admin_user",
+            admin_user.pk,
+            resource_repr=f"{admin_user.user.username} ({admin_user.user.email})",
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminUserRestoreView(APIView):
+    permission_classes = [has_admin_permission("admin_users.delete")]
+
+    def post(self, request, pk):
+        admin_user = AdminUser.objects.filter(
+            pk=pk,
+            user__is_superuser=False,
+        ).filter(Q(user__is_active=False) | Q(is_active=False)).first()
+        if not admin_user:
+            return Response({"error": "Inactive staff user not found."}, status=status.HTTP_404_NOT_FOUND)
+        admin_user.user.is_active = True
+        admin_user.user.save(update_fields=["is_active"])
+        admin_user.is_active = True
+        admin_user.save(update_fields=["is_active"])
+        log_admin_action(
+            request,
+            "admin_user_reactivated",
+            "admin_user",
+            admin_user.pk,
+            resource_repr=f"{admin_user.user.username} ({admin_user.user.email})",
+        )
+        return Response({"message": "Staff account reactivated."})
 
 
 class AdminUserResetPasswordView(APIView):
@@ -2327,7 +2627,7 @@ class AdminUserResetPasswordView(APIView):
     
     def post(self, request, pk):
         try:
-            admin_user = AdminUser.objects.get(pk=pk)
+            admin_user = AdminUser.objects.get(pk=pk, user__is_active=True)
         except AdminUser.DoesNotExist:
             return Response({"error": "Admin user not found."}, status=status.HTTP_404_NOT_FOUND)
         
@@ -2348,7 +2648,7 @@ class AdminUserUnlockView(APIView):
     
     def post(self, request, pk):
         try:
-            admin_user = AdminUser.objects.get(pk=pk)
+            admin_user = AdminUser.objects.get(pk=pk, user__is_active=True)
         except AdminUser.DoesNotExist:
             return Response({"error": "Admin user not found."}, status=status.HTTP_404_NOT_FOUND)
         
@@ -2381,9 +2681,12 @@ class AdminStaffUserListView(generics.ListAPIView):
     permission_classes = [has_admin_permission('admin_users.view')]
     
     def get_queryset(self):
-        return AdminUser.objects.select_related('user').prefetch_related('groups').filter(
+        users = AdminUser.objects.select_related('user').prefetch_related('groups').filter(
             user__is_superuser=False
         )
+        if self.request.query_params.get("include_inactive") == "true":
+            return users
+        return users.filter(user__is_active=True, is_active=True)
 
 
 class AdminStaffUserDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -2400,7 +2703,7 @@ class AdminStaffUserDetailView(generics.RetrieveUpdateDestroyAPIView):
     
     def get_permissions(self):
         if self.request.method in ['PUT', 'PATCH']:
-            return [has_admin_permission('admin_users.edit')()]
+            return _admin_user_update_permissions(self.request)
         elif self.request.method == 'DELETE':
             return [has_admin_permission('admin_users.delete')()]
         return [has_admin_permission('admin_users.view')()]
@@ -2426,7 +2729,7 @@ class AdminStaffUserDetailView(generics.RetrieveUpdateDestroyAPIView):
                     status=status.HTTP_403_FORBIDDEN
                 )
         
-        return super().update(request, *args, **kwargs)
+        return super().update(request, *args, partial=partial, **kwargs)
     
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -2436,7 +2739,41 @@ class AdminStaffUserDetailView(generics.RetrieveUpdateDestroyAPIView):
                 {"error": "Cannot delete superuser accounts."},
                 status=status.HTTP_403_FORBIDDEN
             )
-        return super().destroy(request, *args, **kwargs)
+        _deactivate_account(instance.user)
+        instance.is_active = False
+        instance.save(update_fields=["is_active"])
+        log_admin_action(
+            request,
+            "admin_user_deactivated",
+            "admin_user",
+            instance.pk,
+            resource_repr=f"{instance.user.username} ({instance.user.email})",
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminStaffUserRestoreView(APIView):
+    permission_classes = [has_admin_permission("admin_users.delete")]
+
+    def post(self, request, pk):
+        admin_user = AdminUser.objects.filter(
+            pk=pk,
+            user__is_superuser=False,
+        ).filter(Q(user__is_active=False) | Q(is_active=False)).first()
+        if not admin_user:
+            return Response({"error": "Inactive staff user not found."}, status=status.HTTP_404_NOT_FOUND)
+        admin_user.user.is_active = True
+        admin_user.user.save(update_fields=["is_active"])
+        admin_user.is_active = True
+        admin_user.save(update_fields=["is_active"])
+        log_admin_action(
+            request,
+            "admin_user_reactivated",
+            "admin_user",
+            admin_user.pk,
+            resource_repr=f"{admin_user.user.username} ({admin_user.user.email})",
+        )
+        return Response({"message": "Staff account reactivated."})
 
 
 class AdminStaffUserResetPasswordView(APIView):
@@ -2448,7 +2785,7 @@ class AdminStaffUserResetPasswordView(APIView):
     
     def post(self, request, pk):
         try:
-            admin_user = AdminUser.objects.get(pk=pk)
+            admin_user = AdminUser.objects.get(pk=pk, user__is_active=True)
         except AdminUser.DoesNotExist:
             return Response({"error": "Staff user not found."}, status=status.HTTP_404_NOT_FOUND)
         
@@ -2552,9 +2889,22 @@ class AdminCreateStaffUserView(APIView):
         )
         
         # Assign 'Viewers' group by default
-        viewers_group = AdminGroup.objects.filter(name__iexact='Viewers').first()
-        if viewers_group:
-            admin_user.groups.add(viewers_group)
+        viewers_group, _ = AdminGroup.objects.get_or_create(
+            name="Viewers",
+            defaults={
+                "description": "Read-only access to admin features",
+                "permissions": [
+                    "users.view",
+                    "photos.view",
+                    "verifications.view",
+                    "renewals.view",
+                    "reports.view",
+                    "analytics.view",
+                ],
+                "is_system_group": True,
+            },
+        )
+        admin_user.groups.add(viewers_group)
         
         # Log the action
         log_admin_action(request, 'create', 'admin_user', admin_user.pk,
@@ -2586,7 +2936,7 @@ class AdminResetUserPasswordView(APIView):
     
     def post(self, request, pk):
         try:
-            user = CustomUser.objects.get(pk=pk)
+            user = CustomUser.objects.get(pk=pk, is_active=True)
         except CustomUser.DoesNotExist:
             return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
         
@@ -2628,6 +2978,7 @@ class UserChangePasswordView(APIView):
     User-facing password change endpoint (for forced password change on first login).
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "password_change"
     
     def post(self, request):
         old_password = request.data.get('old_password')
@@ -2664,8 +3015,29 @@ class UserChangePasswordView(APIView):
         return Response({"message": "Password changed successfully."})
 
 
+def _admin_auth_user_details(user):
+    admin_profile = getattr(user, "admin_profile_rel", None)
+    return {
+        "id": user.id,
+        "username": user.username,
+        "email": user.email,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "employee_id": admin_profile.employee_id if admin_profile else "Superuser",
+        "department": admin_profile.department if admin_profile else "Administration",
+        "groups": (
+            [group.name for group in admin_profile.groups.all()]
+            if admin_profile
+            else ["Superusers"]
+        ),
+        "permissions": admin_profile.get_all_permissions() if admin_profile else ["*"],
+        "must_change_password": user.must_change_password,
+    }
+
+
 class AdminAuthLoginView(APIView):
     permission_classes = []
+    throttle_scope = "admin_login"
     
     def post(self, request):
         from .permissions import AdminAuthenticationBackend
@@ -2686,20 +3058,9 @@ class AdminAuthLoginView(APIView):
             log_admin_action(request, 'login', 'auth', user.pk,
                              resource_repr=f'{user.username} ({user.email})',
                              metadata={'actor_type': 'admin'})
-            admin_profile = user.admin_profile_rel
             return Response({
                 "token": token.key,
-                "user": {
-                    "id": user.id,
-                    "username": user.username,
-                    "email": user.email,
-                    "first_name": user.first_name,
-                    "last_name": user.last_name,
-                    "employee_id": admin_profile.employee_id,
-                    "department": admin_profile.department,
-                    "groups": [g.name for g in admin_profile.groups.all()],
-                    "permissions": admin_profile.get_all_permissions(),
-                }
+                "user": _admin_auth_user_details(user),
             })
         
         return Response(
@@ -2712,21 +3073,7 @@ class AdminAuthMeView(APIView):
     permission_classes = [IsAdminUserPerm]
     
     def get(self, request):
-        admin_profile = request.user.admin_profile_rel
-        return Response({
-            "user": {
-                "id": request.user.id,
-                "username": request.user.username,
-                "email": request.user.email,
-                "first_name": request.user.first_name,
-                "last_name": request.user.last_name,
-                "employee_id": admin_profile.employee_id,
-                "department": admin_profile.department,
-                "groups": [g.name for g in admin_profile.groups.all()],
-                "permissions": admin_profile.get_all_permissions(),
-                "must_change_password": request.user.must_change_password,
-            }
-        })
+        return Response({"user": _admin_auth_user_details(request.user)})
 
 
 class AdminAuthChangePasswordView(APIView):
@@ -2751,9 +3098,10 @@ class AdminAuthChangePasswordView(APIView):
         request.user.set_password(new_password)
         request.user.save()
         
-        admin_profile = request.user.admin_profile_rel
-        admin_profile.password_changed_at = timezone.now()
-        admin_profile.save(update_fields=['password_changed_at'])
+        admin_profile = getattr(request.user, "admin_profile_rel", None)
+        if admin_profile:
+            admin_profile.password_changed_at = timezone.now()
+            admin_profile.save(update_fields=['password_changed_at'])
         log_admin_action(request, 'password_reset', 'auth', request.user.pk,
                          resource_repr=f'{request.user.username} ({request.user.email})')
         return Response({"message": "Password changed successfully."})
@@ -2840,6 +3188,7 @@ class AdminAuditLogListView(generics.ListAPIView):
     queryset = AdminAuditLog.objects.select_related('admin_user__user')
     serializer_class = AdminAuditLogSerializer
     permission_classes = [has_admin_permission('audit_logs.view')]
+    throttle_scope = "admin_heavy_read"
     
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -2920,10 +3269,12 @@ class AdminAuditLogListView(generics.ListAPIView):
 
 class AdminAnalyticsView(APIView):
     permission_classes = [IsAdminUserPerm]
+    throttle_scope = "admin_heavy_read"
 
     def get(self, request):
         now = timezone.now()
         profiles = CustomUser.objects.filter(
+            is_active=True,
             is_admin_user=False,
             is_staff=False,
             is_superuser=False,
@@ -2983,6 +3334,7 @@ class AdminAnalyticsView(APIView):
 
         pending_photos = UserPhoto.objects.filter(
             moderation_status="pending",
+            user__is_active=True,
             user__is_verified=True,
             user__is_admin_user=False,
             user__is_staff=False,
@@ -2993,10 +3345,12 @@ class AdminAnalyticsView(APIView):
             | Q(renewal_pending=True)
         ).count()
         active_shortlists = Shortlist.objects.filter(
+            user__is_active=True,
             user__is_admin_user=False,
             user__is_staff=False,
             user__is_superuser=False,
             shortlisted_user__is_admin_user=False,
+            shortlisted_user__is_active=True,
             shortlisted_user__is_staff=False,
             shortlisted_user__is_superuser=False,
         ).count()
@@ -3013,6 +3367,7 @@ class AdminAnalyticsView(APIView):
             "renewals_due": renewals_due,
             "active_shortlists": active_shortlists,
             "unique_profile_visitors": ProfileViewLog.objects.filter(
+                visitor__is_active=True,
                 visitor__is_admin_user=False,
                 visitor__is_staff=False,
                 visitor__is_superuser=False,
@@ -3039,6 +3394,7 @@ class AdminPhotosPendingView(APIView):
 
         photos = UserPhoto.objects.select_related("user").filter(
             moderation_status=photo_status,
+            user__is_active=True,
             user__is_verified=True,
         )
         from .serializers import UserPhotoSerializer
@@ -3055,7 +3411,7 @@ class AdminPhotoModerateView(APIView):
     def post(self, request, pk):
         from .models import UserPhoto
         try:
-            photo = UserPhoto.objects.select_related("user").get(pk=pk)
+            photo = UserPhoto.objects.select_related("user").get(pk=pk, user__is_active=True)
         except UserPhoto.DoesNotExist:
             return Response({"error": "Photo not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -3195,6 +3551,7 @@ class CommunityListView(APIView):
     def get(self, request):
         # Get distinct castes from verified users
         communities = CustomUser.objects.filter(
+            is_active=True,
             is_verified=True,
             is_hidden=False,
             is_superuser=False,
@@ -3213,6 +3570,7 @@ class CommunityListView(APIView):
         for community in communities:
             count = CustomUser.objects.filter(
                 cast=community,
+                is_active=True,
                 is_verified=True,
                 is_hidden=False,
                 is_superuser=False,
@@ -3235,6 +3593,7 @@ class StatsView(APIView):
     
     def get(self, request):
         visible_profiles = CustomUser.objects.filter(
+            is_active=True,
             is_verified=True,
             is_hidden=False,
             is_superuser=False,
@@ -3266,6 +3625,8 @@ class SuccessStoryListView(APIView):
 
 
 class SearchFiltersView(APIView):
+    throttle_scope = "profile_search"
+
     """
     Get dynamic filter options for the Search page
     Returns distinct values from verified profiles for education, city, community, etc.
@@ -3275,6 +3636,7 @@ class SearchFiltersView(APIView):
     def get(self, request):
         # Base queryset: verified, non-hidden, non-superuser, non-admin users
         base_qs = CustomUser.objects.filter(
+            is_active=True,
             is_verified=True,
             is_hidden=False,
             is_superuser=False,

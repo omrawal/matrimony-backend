@@ -14,6 +14,7 @@ from .views import (
     AdminReportsView,
     AdminSettingsView,
     AdminUserManagementView,
+    AdminRestoreUserView,
     AdminVerifyUserView,
     CloudinarySignatureView,
     CloudinaryUploadView,
@@ -56,6 +57,8 @@ from .views import (
     # Staff management views
     AdminStaffUserListView,
     AdminStaffUserDetailView,
+    AdminStaffUserRestoreView,
+    AdminUserRestoreView,
     AdminStaffUserResetPasswordView,
     # Homepage data views
     CommunityListView,
@@ -96,6 +99,7 @@ urlpatterns = [
     path("admin/verify-user/<int:user_id>/", AdminVerifyUserView.as_view()),
     path("admin/manage-users/", AdminUserManagementView.as_view()),
     path("admin/manage-users/<int:user_id>/", AdminUserManagementView.as_view()),
+    path("admin/manage-users/<int:user_id>/restore/", AdminRestoreUserView.as_view()),
     path(
         "admin/manage-users/<int:user_id>/photos/<str:action>/",
         AdminManageUserPhotosView.as_view(),
@@ -117,6 +121,7 @@ urlpatterns = [
     path("admin/groups/permissions/", AdminPermissionListView.as_view()),
     path("admin/users/", AdminUserListCreateView.as_view()),
     path("admin/users/<int:pk>/", AdminUserDetailView.as_view()),
+    path("admin/users/<int:pk>/restore/", AdminUserRestoreView.as_view()),
     path("admin/users/<int:pk>/reset-password/", AdminUserResetPasswordView.as_view()),
     path("admin/users/<int:pk>/unlock/", AdminUserUnlockView.as_view()),
     path("admin/users/<int:pk>/audit-logs/", AdminUserAuditLogsView.as_view()),
@@ -134,6 +139,7 @@ urlpatterns = [
     # Staff management endpoints
     path("admin/staff/", AdminStaffUserListView.as_view()),
     path("admin/staff/<int:pk>/", AdminStaffUserDetailView.as_view()),
+    path("admin/staff/<int:pk>/restore/", AdminStaffUserRestoreView.as_view()),
     path("admin/staff/<int:pk>/reset-password/", AdminStaffUserResetPasswordView.as_view()),
     # Homepage data endpoints
     path("communities/", CommunityListView.as_view()),

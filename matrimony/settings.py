@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
+from ipaddress import ip_network
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -93,6 +94,46 @@ INSTALLED_APPS = [
     "rest_framework.authtoken",
 ]
 
+def cache_config_for_environment(redis_url, app_environment):
+    if redis_url:
+        if not redis_url.startswith(("redis://", "rediss://", "unix://")):
+            raise ImproperlyConfigured(
+                "REDIS_URL must use redis://, rediss://, or unix://."
+            )
+        return {
+            "default": {
+                "BACKEND": "django.core.cache.backends.redis.RedisCache",
+                "LOCATION": redis_url,
+                "KEY_PREFIX": "matrimony",
+            }
+        }
+    if app_environment != "dev":
+        raise ImproperlyConfigured(
+            "REDIS_URL is required outside development so API rate limits are "
+            "shared across application workers."
+        )
+    return {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "matrimony-development",
+            "KEY_PREFIX": "matrimony",
+        }
+    }
+
+
+CACHES = cache_config_for_environment(os.getenv("REDIS_URL", "").strip(), APP_ENV)
+
+_trusted_proxy_cidrs = os.getenv("TRUSTED_PROXY_CIDRS", "").strip()
+try:
+    TRUSTED_PROXY_NETWORKS = tuple(
+        ip_network(cidr.strip(), strict=False)
+        for cidr in _trusted_proxy_cidrs.split(",")
+        if cidr.strip()
+    )
+except ValueError as exc:
+    raise ImproperlyConfigured("TRUSTED_PROXY_CIDRS must contain valid IP networks.") from exc
+
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
@@ -100,6 +141,27 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.AllowAny",
     ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "profiles.throttling.TrustedClientAnonRateThrottle",
+        "profiles.throttling.SharedUserRateThrottle",
+        "profiles.throttling.TrustedClientScopedRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "30/minute",
+        "user": "120/minute",
+        "login": "5/minute",
+        "admin_login": "5/minute",
+        "profile_detail": "60/minute",
+        "profile_search": "30/minute",
+        "media_signature": "10/minute",
+        "media_upload": "10/minute",
+        "media_private_read": "30/minute",
+        "onboarding": "10/minute",
+        "contact_view": "10/minute",
+        "password_change": "5/hour",
+        "admin_export": "3/minute",
+        "admin_heavy_read": "20/minute",
+    },
 }
 
 MIDDLEWARE = [
@@ -111,6 +173,7 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    "profiles.throttling.ApiRequestRateLimitMiddleware",
     "profiles.middleware.AuditLogMiddleware",
 ]
 CORS_ALLOWED_ORIGINS = [

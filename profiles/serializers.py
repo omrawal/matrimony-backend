@@ -2,6 +2,7 @@ from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from django.urls import reverse
 from .models import CustomUser, IDProof, Interest, ProfileViewLog, UserPhoto, Report, SystemSetting
+from .permissions import user_has_admin_permission
 from datetime import datetime
 
 
@@ -20,6 +21,8 @@ class IndianDateField(serializers.DateField):
     Custom DateField that accepts DD/MM/YYYY format (Indian format)
     """
     def to_internal_value(self, value):
+        if value == "" and self.allow_null:
+            return None
         if isinstance(value, str):
             # Try DD/MM/YYYY format first
             try:
@@ -49,6 +52,7 @@ class UserSerializer(serializers.ModelSerializer):
             )
         ],
     )
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     
     def validate_phone_number(self, value):
         """Validate phone number is exactly 10 digits"""
@@ -57,9 +61,27 @@ class UserSerializer(serializers.ModelSerializer):
         if len(value) != 10:
             raise serializers.ValidationError("Phone number must be exactly 10 digits.")
         return value
+
+    def to_internal_value(self, data):
+        normalized_data = data.copy()
+        for field_name, field in self.fields.items():
+            if (
+                normalized_data.get(field_name) == ""
+                and field.allow_null
+                and not isinstance(field, serializers.CharField)
+            ):
+                normalized_data[field_name] = None
+        return super().to_internal_value(normalized_data)
+
+    def validate(self, attrs):
+        if self.instance is None and not attrs.get("date_of_birth"):
+            raise serializers.ValidationError(
+                {"date_of_birth": "Date of birth is required."}
+            )
+        return attrs
     gender = serializers.ChoiceField(choices=CustomUser.GENDER_CHOICES, required=True)
     age = serializers.ReadOnlyField()
-    date_of_birth = IndianDateField(required=True)
+    date_of_birth = IndianDateField(required=False, allow_null=True)
 
     # Custom read-only field computed at runtime
     full_name = serializers.SerializerMethodField()
@@ -131,6 +153,7 @@ class UserSerializer(serializers.ModelSerializer):
             "photo_summary",
             "id_proofs",
             "is_hidden",
+            "is_active",
             "is_shortlisted",  # Added here
             "mother_contact",
             "father_contact",
@@ -145,17 +168,15 @@ class UserSerializer(serializers.ModelSerializer):
             "is_admin_user": {"read_only": True},
             "is_verified": {"read_only": True},
             "must_change_password": {"read_only": True},
+            "is_active": {"read_only": True},
             "visibility_expires_at": {"read_only": True},
             "renewal_pending": {"read_only": True},
         }
 
     def validate_email(self, value):
-        # 1. Skip validation if the user leaves the email blank
         if not value:
-            return value
+            return None
 
-        # 2. Check for case-insensitive duplicates, ignoring the current user
-        # (This prevents crashes when a user edits their own profile later)
         user_id = self.instance.id if self.instance else None
 
         if CustomUser.objects.exclude(id=user_id).filter(email__iexact=value).exists():
@@ -222,7 +243,9 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_id_proofs(self, obj):
         request = self.context.get("request")
-        if request and request.user and request.user.is_authenticated and request.user.is_admin_user:
+        if request and user_has_admin_permission(
+            request.user, "verifications.view"
+        ):
             return admin_id_proof_links(obj.id_proofs.all())
         return []
 
@@ -264,15 +287,25 @@ class UserSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        can_view_private_details = (
+        is_owner = bool(
             user
             and user.is_authenticated
-            and (user.is_admin_user or user.id == instance.id)
+            and user.id == instance.id
         )
-        if not can_view_private_details:
-            for field in ("address", "mother_contact", "father_contact"):
+        can_view_contacts = is_owner or user_has_admin_permission(
+            user, "users.view_contact"
+        )
+        can_view_private_details = (
+            is_owner
+            or user_has_admin_permission(user, "users.view")
+        )
+        if not can_view_contacts:
+            for field in ("phone_number", "email", "address", "mother_contact", "father_contact"):
                 data.pop(field, None)
+        if not can_view_private_details:
             data.pop("photo_summary", None)
+        if not user_has_admin_permission(user, "verifications.view"):
+            data.pop("id_proofs", None)
         return data
 
     def get_age(self, obj):
