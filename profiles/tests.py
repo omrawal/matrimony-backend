@@ -1433,6 +1433,34 @@ class ProfileWorkflowTests(TestCase):
         self.assertEqual(admin_login.status_code, 200)
         self.assertEqual(admin_login.data["user"]["permissions"], ["*"])
 
+    def test_staff_can_log_in_with_staff_username_without_email(self):
+        staff_user = CustomUser.objects.create_user(
+            username="BSS9000",
+            staff_username="jane_doe",
+            password="password123",
+            first_name="Jane",
+            last_name="Doe",
+            is_admin_user=True,
+        )
+        AdminUser.objects.create(user=staff_user, employee_id="STF9000")
+
+        login = self.client.post(
+            "/api/login/",
+            {"username": "jane_doe", "password": "password123"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(login.data["username"], staff_user.username)
+        self.assertTrue(login.data["is_admin_user"])
+
+        admin_login = self.client.post(
+            "/api/admin/auth/login/",
+            {"email": "jane_doe", "password": "password123"},
+            format="json",
+        )
+        self.assertEqual(admin_login.status_code, 200)
+        self.assertEqual(admin_login.data["user"]["username"], staff_user.username)
+
     def test_interest_acceptance_creates_mutual_match_and_audit_events(self):
         now = timezone.now()
         self.viewer.is_verified = True

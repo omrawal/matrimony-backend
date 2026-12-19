@@ -8,6 +8,8 @@ class OmniAuthBackend(ModelBackend):
     def authenticate(self, request, username=None, password=None, **kwargs):
         # Build query dynamically to avoid matching on None/empty phone_number
         query = Q(username__iexact=username) | Q(email__iexact=username)
+        if username:
+            query |= Q(staff_username__iexact=username, is_admin_user=True)
         
         # Only add phone_number to query if username looks like a phone number (10 digits)
         if username and username.isdigit() and len(username) == 10:
