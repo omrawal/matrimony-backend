@@ -1,10 +1,17 @@
+import os
 import random
 from datetime import date, timedelta
 
-from django.core.management.base import BaseCommand
+import cloudinary.uploader
+import requests
+from cloudinary.exceptions import Error as CloudinaryError
+from django.conf import settings
+from django.core.files.base import ContentFile
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from profiles.models import CustomUser
+from profiles.media_storage import save_local_profile_image
+from profiles.models import CustomUser, UserPhoto
 
 # ---------------------------------------------------------------------------
 # Realistic dummy data pools
@@ -90,7 +97,57 @@ BIO_TEMPLATES_FEMALE = [
 ]
 
 MOBILE_PREFIXES = ['7', '8', '9', '6']
-DEV_PASSWORD = 'password123'
+DEV_PASSWORD = 'Changeme00'
+
+# Cloudinary configuration - uses env vars from settings
+# Dummy image URLs for different genders (using placeholder images that we'll upload to Cloudinary)
+DUMMY_MALE_IMAGES = [
+    'https://via.placeholder.com/400x500/3B82F6/FFFFFF?text=Male+Profile+1',
+    'https://via.placeholder.com/400x500/1E40AF/FFFFFF?text=Male+Profile+2',
+    'https://via.placeholder.com/400x500/2563EB/FFFFFF?text=Male+Profile+3',
+    'https://via.placeholder.com/400x500/1D4ED8/FFFFFF?text=Male+Profile+4',
+    'https://via.placeholder.com/400x500/3B82F6/FFFFFF?text=Male+Profile+5',
+]
+
+DUMMY_FEMALE_IMAGES = [
+    'https://via.placeholder.com/400x500/EC4899/FFFFFF?text=Female+Profile+1',
+    'https://via.placeholder.com/400x500/DB2777/FFFFFF?text=Female+Profile+2',
+    'https://via.placeholder.com/400x500/F472B6/FFFFFF?text=Female+Profile+3',
+    'https://via.placeholder.com/400x500/F9A8D4/FFFFFF?text=Female+Profile+4',
+    'https://via.placeholder.com/400x500/EC4899/FFFFFF?text=Female+Profile+5',
+]
+
+
+def upload_image_to_cloudinary(image_url, folder, public_id_prefix):
+    """Store a seed image in the storage selected for this environment."""
+    if settings.MEDIA_STORAGE == "local":
+        try:
+            response = requests.get(image_url, timeout=(3, 20))
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise CommandError(f"Could not download a seed profile image: {exc}") from exc
+        if not response.headers.get("Content-Type", "").startswith("image/"):
+            raise CommandError("The seed image source did not return an image.")
+        name, media_url = save_local_profile_image(
+            ContentFile(response.content, name=f"{public_id_prefix}.jpg")
+        )
+        return media_url, name
+
+    try:
+        result = cloudinary.uploader.upload(
+            image_url,
+            folder=folder,
+            public_id=f"{public_id_prefix}_{random.randint(10000, 99999)}",
+            resource_type="image",
+            transformation=[
+                {'width': 400, 'height': 500, 'crop': 'fill', 'gravity': 'face'},
+                {'quality': 'auto:good'},
+                {'fetch_format': 'auto'}
+            ]
+        )
+        return result['secure_url'], result['public_id']
+    except CloudinaryError as exc:
+        raise CommandError(f"Could not upload a seed image to Cloudinary: {exc}") from exc
 
 
 def random_dob(min_age: int, max_age: int) -> date:
@@ -171,8 +228,9 @@ class Command(BaseCommand):
 
         if reset and not dry_run:
             deleted, _ = CustomUser.objects.filter(is_superuser=False).delete()
+            UserPhoto.objects.all().delete()
             self.stdout.write(self.style.WARNING(
-                'Deleted %d existing non-superuser profile(s).' % deleted
+                'Deleted %d existing non-superuser profile(s) and photos.' % deleted
             ))
         elif reset and dry_run:
             count = CustomUser.objects.filter(is_superuser=False).count()
@@ -197,11 +255,14 @@ class Command(BaseCommand):
 
         created = []
 
+        self.stdout.write(self.style.NOTICE('Uploading profile images to Cloudinary...'))
+
         for gender, count in (('male', male_count), ('female', female_count)):
             first_names = MALE_FIRST_NAMES if gender == 'male' else FEMALE_FIRST_NAMES
             professions = PROFESSIONS_MALE if gender == 'male' else PROFESSIONS_FEMALE
+            dummy_images = DUMMY_MALE_IMAGES if gender == 'male' else DUMMY_FEMALE_IMAGES
 
-            for _ in range(count):
+            for i in range(count):
                 first = random.choice(first_names)
                 last = random.choice(LAST_NAMES)
                 city = random.choice(CITIES)
@@ -248,7 +309,25 @@ class Command(BaseCommand):
                 user.set_password(DEV_PASSWORD)
                 user.save()
 
+                # Upload 1-3 photos to the active environment's storage
+                num_photos = random.randint(1, 3)
+                selected_images = random.sample(dummy_images, min(num_photos, len(dummy_images)))
+
+                for idx, img_url in enumerate(selected_images):
+                    cloudinary_url, public_id = upload_image_to_cloudinary(
+                        img_url,
+                        folder=f'{settings.CLOUDINARY_PROFILE_FOLDER}/seed',
+                        public_id_prefix=f'{gender}_{user.username}'
+                    )
+                    UserPhoto.objects.create(
+                        user=user,
+                        image_url=cloudinary_url,
+                        public_id=public_id,
+                        is_profile_pic=(idx == 0)  # First photo is profile pic
+                    )
+
                 created.append(user)
+                self.stdout.write(f'  Created {gender} user: {user.username} ({user.first_name} {user.last_name}) with {num_photos} photo(s)')
 
         self.stdout.write('')
         self.stdout.write(self.style.SUCCESS('=' * 90))
@@ -278,4 +357,10 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             '  Note: pref_age_min / pref_age_max were auto-calculated from DOB.'
         ))
+        storage_summary = (
+            "local media"
+            if settings.MEDIA_STORAGE == "local"
+            else f"Cloudinary (folder: {settings.CLOUDINARY_PROFILE_FOLDER}/seed)"
+        )
+        self.stdout.write(self.style.SUCCESS(f"  Profile images stored in {storage_summary}"))
         self.stdout.write('')

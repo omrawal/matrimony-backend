@@ -11,13 +11,52 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
+from ipaddress import ip_network
 from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 import cloudinary
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+_environment = os.getenv("APP_ENV", os.getenv("DATABASE_ENV", "dev")).strip().lower()
+APP_ENV = {
+    "local": "dev",
+    "development": "dev",
+    "production": "prod",
+}.get(_environment, _environment)
+if APP_ENV not in {"dev", "uat", "prod"}:
+    raise ImproperlyConfigured("APP_ENV must be one of: dev, uat, prod.")
+
+
+def resolve_media_environment(media_environment, app_environment):
+    if not media_environment:
+        media_environment = "local" if app_environment == "dev" else app_environment
+    media_environment = media_environment.strip().lower()
+    media_environment = {
+        "dev": "local",
+        "development": "local",
+        "production": "prod",
+    }.get(media_environment, media_environment)
+    if media_environment not in {"local", "uat", "prod"}:
+        raise ImproperlyConfigured("MEDIA_ENV must be one of: local, uat, prod.")
+    return media_environment
+
+
+MEDIA_ENV = resolve_media_environment(os.getenv("MEDIA_ENV"), APP_ENV)
+IS_LOCAL_ENV = APP_ENV == "dev"
+MEDIA_STORAGE = "local" if MEDIA_ENV == "local" else "cloudinary"
+_cloudinary_environment = "dev" if MEDIA_ENV == "local" else MEDIA_ENV
+CLOUDINARY_FOLDER = os.getenv(
+    f"{_cloudinary_environment.upper()}_CLOUDINARY_FOLDER",
+    f"matrimony_{_cloudinary_environment}",
+).strip("/") or f"matrimony_{_cloudinary_environment}"
+CLOUDINARY_PROFILE_FOLDER = f"{CLOUDINARY_FOLDER}/profiles"
+CLOUDINARY_ID_PROOF_FOLDER = f"{CLOUDINARY_FOLDER}/id_proofs"
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
@@ -26,9 +65,18 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 SECRET_KEY = "django-insecure-1oo5mt&!sncq!4ojyqt=_t-7l$(8su7u(*+2#ze5)6hum=m-h^"
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.getenv("DJANGO_DEBUG", "true" if IS_LOCAL_ENV else "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv(
+        "ALLOWED_HOSTS",
+        "localhost,127.0.0.1" if IS_LOCAL_ENV else "",
+    ).split(",")
+    if host.strip()
+]
 
 
 # Application definition
@@ -46,6 +94,46 @@ INSTALLED_APPS = [
     "rest_framework.authtoken",
 ]
 
+def cache_config_for_environment(redis_url, app_environment):
+    if redis_url:
+        if not redis_url.startswith(("redis://", "rediss://", "unix://")):
+            raise ImproperlyConfigured(
+                "REDIS_URL must use redis://, rediss://, or unix://."
+            )
+        return {
+            "default": {
+                "BACKEND": "django.core.cache.backends.redis.RedisCache",
+                "LOCATION": redis_url,
+                "KEY_PREFIX": "matrimony",
+            }
+        }
+    if app_environment != "dev":
+        raise ImproperlyConfigured(
+            "REDIS_URL is required outside development so API rate limits are "
+            "shared across application workers."
+        )
+    return {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "matrimony-development",
+            "KEY_PREFIX": "matrimony",
+        }
+    }
+
+
+CACHES = cache_config_for_environment(os.getenv("REDIS_URL", "").strip(), APP_ENV)
+
+_trusted_proxy_cidrs = os.getenv("TRUSTED_PROXY_CIDRS", "").strip()
+try:
+    TRUSTED_PROXY_NETWORKS = tuple(
+        ip_network(cidr.strip(), strict=False)
+        for cidr in _trusted_proxy_cidrs.split(",")
+        if cidr.strip()
+    )
+except ValueError as exc:
+    raise ImproperlyConfigured("TRUSTED_PROXY_CIDRS must contain valid IP networks.") from exc
+
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
@@ -53,6 +141,27 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.AllowAny",
     ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "profiles.throttling.TrustedClientAnonRateThrottle",
+        "profiles.throttling.SharedUserRateThrottle",
+        "profiles.throttling.TrustedClientScopedRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "30/minute",
+        "user": "120/minute",
+        "login": "5/minute",
+        "admin_login": "5/minute",
+        "profile_detail": "60/minute",
+        "profile_search": "30/minute",
+        "media_signature": "10/minute",
+        "media_upload": "10/minute",
+        "media_private_read": "30/minute",
+        "onboarding": "10/minute",
+        "contact_view": "10/minute",
+        "password_change": "5/hour",
+        "admin_export": "3/minute",
+        "admin_heavy_read": "20/minute",
+    },
 }
 
 MIDDLEWARE = [
@@ -64,10 +173,14 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    "profiles.throttling.ApiRequestRateLimitMiddleware",
+    "profiles.middleware.AuditLogMiddleware",
 ]
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",  # Standard Vite port
+    "http://localhost:5174",  # Standard Vite port
     "http://127.0.0.1:5173",
+    "http://127.0.0.1:5174",
 ]
 
 ROOT_URLCONF = "matrimony.urls"
@@ -90,7 +203,8 @@ TEMPLATES = [
 WSGI_APPLICATION = "matrimony.wsgi.application"
 
 MEDIA_URL = "/media/"
-MEDIA_ROOT = os.path.join(BASE_DIR, "media")
+MEDIA_ROOT = BASE_DIR / "media"
+PRIVATE_ID_PROOFS_ROOT = BASE_DIR / "private_id_proofs"
 
 AUTH_USER_MODEL = "profiles.CustomUser"
 
@@ -98,26 +212,84 @@ AUTH_USER_MODEL = "profiles.CustomUser"
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-DATABASE_ENV = os.getenv("DATABASE_ENV", "dev").strip().lower()
+def database_config_from_url(database_url):
+    parsed = urlsplit(database_url)
+    scheme = parsed.scheme.lower().split("+", 1)[0]
+    query_options = dict(parse_qsl(parsed.query, keep_blank_values=True))
 
-if DATABASE_ENV == "prod":
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": os.getenv("POSTGRES_DB"),
-            "USER": os.getenv("POSTGRES_USER"),
-            "PASSWORD": os.getenv("POSTGRES_PASSWORD"),
-            "HOST": os.getenv("POSTGRES_HOST"),
-            "PORT": os.getenv("POSTGRES_PORT"),
+    if scheme in {"sqlite", "sqlite3"}:
+        if parsed.path.startswith("//"):
+            database_name = parsed.path[1:]
+        else:
+            database_name = unquote(parsed.path.lstrip("/"))
+        if not database_name:
+            raise ImproperlyConfigured("SQLite database URL must include a database path.")
+        if database_name != ":memory:" and not os.path.isabs(database_name):
+            database_name = str(BASE_DIR / database_name)
+        return {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": database_name,
+            "OPTIONS": query_options,
         }
+
+    engines = {
+        "postgres": "django.db.backends.postgresql",
+        "postgresql": "django.db.backends.postgresql",
+        "mysql": "django.db.backends.mysql",
     }
-else:
+    engine = engines.get(scheme)
+    if not engine:
+        raise ImproperlyConfigured(
+            f"Unsupported database URL scheme '{parsed.scheme}'. "
+            "Supported schemes are sqlite, postgres/postgresql, and mysql."
+        )
+
+    database_name = unquote(parsed.path.lstrip("/"))
+    if not database_name or not parsed.hostname:
+        raise ImproperlyConfigured("Database URL must include a database name and host.")
+    database = {
+        "ENGINE": engine,
+        "NAME": database_name,
+        "USER": unquote(parsed.username or ""),
+        "PASSWORD": unquote(parsed.password or ""),
+        "HOST": parsed.hostname,
+        "PORT": str(parsed.port or ""),
+        "OPTIONS": query_options,
+    }
+    return database
+
+
+_database_url = os.getenv(f"{APP_ENV.upper()}_DATABASE_URL")
+if APP_ENV == "dev":
+    _database_url = _database_url or os.getenv("DATABASE_URL")
+if _database_url:
+    DATABASES = {"default": database_config_from_url(_database_url)}
+    if APP_ENV in {"uat", "prod"} and DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
+        raise ImproperlyConfigured(
+            f"{APP_ENV.upper()}_DATABASE_URL must use a server database, not SQLite."
+        )
+elif APP_ENV == "dev":
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": BASE_DIR / "db.sqlite3",
         }
     }
+elif APP_ENV == "prod" and os.getenv("POSTGRES_DB"):
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.getenv("POSTGRES_DB"),
+            "USER": os.getenv("POSTGRES_USER", ""),
+            "PASSWORD": os.getenv("POSTGRES_PASSWORD", ""),
+            "HOST": os.getenv("POSTGRES_HOST", ""),
+            "PORT": os.getenv("POSTGRES_PORT", ""),
+        }
+    }
+else:
+    raise ImproperlyConfigured(
+        f"Set {APP_ENV.upper()}_DATABASE_URL for the {APP_ENV.upper()} environment."
+    )
 
 
 # Password validation
@@ -168,9 +340,29 @@ USE_TZ = True
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
+_cloudinary_prefix = _cloudinary_environment.upper()
+_cloudinary_cloud_name = (
+    os.getenv(f"{_cloudinary_prefix}_CLOUDINARY_CLOUD_NAME")
+    or os.getenv("CLOUDINARY_CLOUD_NAME")
+)
+_cloudinary_api_key = (
+    os.getenv(f"{_cloudinary_prefix}_CLOUDINARY_API_KEY")
+    or os.getenv("CLOUDINARY_API_KEY")
+)
+_cloudinary_api_secret = (
+    os.getenv(f"{_cloudinary_prefix}_CLOUDINARY_API_SECRET")
+    or os.getenv("CLOUDINARY_API_SECRET")
+)
+if MEDIA_STORAGE == "cloudinary" and not all(
+    (_cloudinary_cloud_name, _cloudinary_api_key, _cloudinary_api_secret)
+):
+    raise ImproperlyConfigured(
+        f"Cloudinary credentials for {APP_ENV.upper()} are required."
+    )
+
 cloudinary.config(
-    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
-    api_key=os.getenv("CLOUDINARY_API_KEY"),
-    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    cloud_name=_cloudinary_cloud_name,
+    api_key=_cloudinary_api_key,
+    api_secret=_cloudinary_api_secret,
     secure=True,
 )
