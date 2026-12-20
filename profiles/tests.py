@@ -404,6 +404,8 @@ class IDProofPersistenceTests(TestCase):
             last_name="Viewer",
             gender="male",
             date_of_birth=date(1994, 1, 1),
+            is_verified=True,
+            visibility_expires_at=timezone.now() + timedelta(days=180),
         )
         self.client.force_authenticate(viewer)
 
@@ -478,6 +480,7 @@ class ProfileWorkflowTests(TestCase):
             gender="female",
             date_of_birth=date(1995, 1, 1),
             is_verified=True,
+            visibility_expires_at=timezone.now() + timedelta(days=180),
         )
         self.viewer = CustomUser.objects.create_user(
             username="profile-viewer",
@@ -487,9 +490,14 @@ class ProfileWorkflowTests(TestCase):
             email="viewer@example.com",
             gender="male",
             date_of_birth=date(1994, 1, 1),
+            is_verified=True,
+            visibility_expires_at=timezone.now() + timedelta(days=180),
         )
 
     def test_admin_analytics_returns_live_profile_and_engagement_counts(self):
+        self.viewer.is_verified = False
+        self.viewer.visibility_expires_at = None
+        self.viewer.save(update_fields=["is_verified", "visibility_expires_at"])
         admin = CustomUser.objects.create_user(
             username="analytics-admin",
             password="password123",
@@ -627,6 +635,49 @@ class ProfileWorkflowTests(TestCase):
 
         response = self.client.get("/api/users/")
         visible_ids = [profile["id"] for profile in response.data]
+        self.assertNotIn(self.owner.pk, visible_ids)
+
+    def test_unverified_member_cannot_browse_or_view_profiles(self):
+        unverified = CustomUser.objects.create_user(
+            username="unverified-viewer",
+            password="password123",
+            first_name="Unverified",
+            last_name="Viewer",
+            email="unverified-viewer@example.com",
+            gender="male",
+        )
+        self.client.force_authenticate(unverified)
+
+        self.assertEqual(self.client.get("/api/users/").status_code, 403)
+        self.assertEqual(self.client.get(f"/api/users/{self.owner.pk}/").status_code, 403)
+        self.assertEqual(self.client.get(f"/api/users/{self.owner.pk}/contact/").status_code, 403)
+        self.assertEqual(self.client.get("/api/me/shortlists/").status_code, 403)
+
+    def test_expired_member_cannot_browse_or_view_profiles(self):
+        self.viewer.visibility_expires_at = timezone.now() - timedelta(seconds=1)
+        self.viewer.renewal_pending = False
+        self.viewer.save(update_fields=["visibility_expires_at", "renewal_pending"])
+        self.client.force_authenticate(self.viewer)
+
+        self.assertEqual(self.client.get("/api/users/").status_code, 403)
+        self.assertEqual(self.client.get(f"/api/users/{self.owner.pk}/").status_code, 403)
+        self.assertEqual(self.client.get(f"/api/users/{self.owner.pk}/contact/").status_code, 403)
+        self.assertEqual(self.client.get("/api/me/shortlists/").status_code, 403)
+
+        self.viewer.visibility_expires_at = timezone.now() + timedelta(days=60)
+        self.viewer.renewal_pending = True
+        self.viewer.save(update_fields=["visibility_expires_at", "renewal_pending"])
+        self.assertEqual(self.client.get("/api/users/").status_code, 403)
+
+    def test_renewal_pending_target_is_hidden_before_expiry(self):
+        self.owner.renewal_pending = True
+        self.owner.save(update_fields=["renewal_pending"])
+        self.client.force_authenticate(self.viewer)
+
+        self.assertEqual(self.client.get(f"/api/users/{self.owner.pk}/").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/users/{self.owner.pk}/contact/").status_code, 404)
+        self.assertEqual(self.client.post(f"/api/users/{self.owner.pk}/shortlist/").status_code, 404)
+        visible_ids = [profile["id"] for profile in self.client.get("/api/users/").data]
         self.assertNotIn(self.owner.pk, visible_ids)
 
     def test_profile_views_and_member_edits_are_audited(self):

@@ -21,6 +21,26 @@ def user_has_admin_permission(user, *perms):
     return admin_profile.is_active and admin_profile.has_any_permission(perms)
 
 
+def has_current_member_visibility(user):
+    if not user or not user.is_authenticated or not user.is_active:
+        return False
+    if user.is_superuser or user.is_staff or user.is_admin_user:
+        return True
+    return (
+        user.is_verified
+        and not user.renewal_pending
+        and user.visibility_expires_at is not None
+        and user.visibility_expires_at >= timezone.now()
+    )
+
+
+class HasCurrentMemberVisibility(permissions.BasePermission):
+    message = "Your profile must be approved and have an active renewal to view member profiles."
+
+    def has_permission(self, request, view):
+        return has_current_member_visibility(request.user)
+
+
 class IsAdminUser(permissions.BasePermission):
     """Check if user is an authenticated admin user"""
     def has_permission(self, request, view):

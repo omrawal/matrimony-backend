@@ -37,8 +37,10 @@ from .serializers import (
 from .permissions import (
     IsAdminUser as IsAdminUserPerm,
     HasAdminPermission,
+    HasCurrentMemberVisibility,
     VerificationActionPermission,
     has_admin_permission,
+    has_current_member_visibility,
     IsSuperUser,
     user_has_admin_permission,
 )
@@ -202,6 +204,16 @@ class UserDetail(generics.RetrieveUpdateDestroyAPIView):
         instance = super().get_object()
         user = self.request.user
         is_other_user = instance.pk != user.pk
+        is_admin = user.is_admin_user or user.is_staff or user.is_superuser
+        if (
+            self.request.method == "GET"
+            and is_other_user
+            and not is_admin
+            and not has_current_member_visibility(user)
+        ):
+            raise PermissionDenied(
+                "Your profile must be approved and have an active renewal to view member profiles."
+            )
         if is_other_user and (user.is_admin_user or user.is_staff or user.is_superuser):
             required_permission = {
                 "GET": "users.view",
@@ -226,8 +238,12 @@ class UserDetail(generics.RetrieveUpdateDestroyAPIView):
             and (
                 not instance.is_verified
                 or instance.is_hidden
+                or instance.renewal_pending
                 or not instance.visibility_expires_at
                 or instance.visibility_expires_at < timezone.now()
+                or instance.is_staff
+                or instance.is_admin_user
+                or instance.is_superuser
             )
         ):
             raise Http404("Profile is not currently visible.")
@@ -286,13 +302,20 @@ class UserDetail(generics.RetrieveUpdateDestroyAPIView):
 # New API endpoint view to read logs belonging to current user
 class VisitorHistoryList(generics.ListAPIView):
     serializer_class = ProfileViewLogSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     def get_queryset(self):
         # Fetch views received by the logged in host
         return ProfileViewLog.objects.filter(
             host=self.request.user,
             visitor__is_active=True,
+            visitor__is_verified=True,
+            visitor__is_hidden=False,
+            visitor__is_staff=False,
+            visitor__is_admin_user=False,
+            visitor__is_superuser=False,
+            visitor__renewal_pending=False,
+            visitor__visibility_expires_at__gte=timezone.now(),
         )
 
 
@@ -1401,9 +1424,19 @@ class ViewContactDetailsAPI(APIView):
         except CustomUser.DoesNotExist:
             return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        is_admin = viewer.is_admin_user or viewer.is_staff or viewer.is_superuser
+        if (
+            viewer.pk != target.pk
+            and not is_admin
+            and not has_current_member_visibility(viewer)
+        ):
+            raise PermissionDenied(
+                "Your profile must be approved and have an active renewal to view member details."
+            )
+
         if (
             viewer.id != target.id
-            and (viewer.is_admin_user or viewer.is_staff or viewer.is_superuser)
+            and is_admin
             and not user_has_admin_permission(viewer, "users.view_contact")
         ):
             raise PermissionDenied("You do not have permission to view contact details.")
@@ -1413,8 +1446,12 @@ class ViewContactDetailsAPI(APIView):
             and (
                 not target.is_verified
                 or target.is_hidden
+                or target.renewal_pending
                 or not target.visibility_expires_at
                 or target.visibility_expires_at < timezone.now()
+                or target.is_staff
+                or target.is_admin_user
+                or target.is_superuser
             )
         ):
             return Response({"error": "Profile is not currently visible."}, status=status.HTTP_404_NOT_FOUND)
@@ -1468,6 +1505,11 @@ class UserList(generics.ListCreateAPIView):
     serializer_class = UserSerializer
     throttle_scope = "profile_search"
 
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [permissions.IsAuthenticated(), HasCurrentMemberVisibility()]
+        return super().get_permissions()
+
     def get_queryset(self):
         # Base: Only show verified, active, non-expired users
         now = timezone.now()
@@ -1476,6 +1518,9 @@ class UserList(generics.ListCreateAPIView):
             is_verified=True,
             is_hidden=False,
             is_superuser=False,
+            is_staff=False,
+            is_admin_user=False,
+            renewal_pending=False,
         ).filter(visibility_expires_at__gte=now)
         user = self.request.user
 
@@ -1522,6 +1567,12 @@ class ToggleShortlistAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, user_id):
+        if not has_current_member_visibility(request.user) and not (
+            request.user.is_admin_user or request.user.is_staff or request.user.is_superuser
+        ):
+            raise PermissionDenied(
+                "Your profile must be approved and have an active renewal to manage shortlists."
+            )
         target_user = generics.get_object_or_404(CustomUser, id=user_id, is_active=True)
         if target_user == request.user:
             return Response({"error": "Cannot shortlist yourself."}, status=status.HTTP_400_BAD_REQUEST)
@@ -1530,8 +1581,12 @@ class ToggleShortlistAPIView(APIView):
             and (
                 not target_user.is_verified
                 or target_user.is_hidden
+                or target_user.renewal_pending
                 or not target_user.visibility_expires_at
                 or target_user.visibility_expires_at < timezone.now()
+                or target_user.is_staff
+                or target_user.is_admin_user
+                or target_user.is_superuser
             )
         ):
             raise Http404("Profile is not currently visible.")
@@ -1575,7 +1630,7 @@ class ToggleShortlistAPIView(APIView):
 
 class ShortlistedUsersAPIView(generics.ListAPIView):
     serializer_class = UserSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     def get_queryset(self):
         # Find all profiles the current user has shortlisted
@@ -1585,6 +1640,10 @@ class ShortlistedUsersAPIView(generics.ListAPIView):
             is_active=True,
             is_verified=True,
             is_hidden=False,
+            is_staff=False,
+            is_admin_user=False,
+            is_superuser=False,
+            renewal_pending=False,
             visibility_expires_at__gte=timezone.now(),
         )
 
@@ -1593,7 +1652,7 @@ def _interest_target(request, user_id):
     viewer = request.user
     if viewer.is_admin_user or viewer.is_staff or viewer.is_superuser:
         raise PermissionDenied("Admin and staff accounts cannot use member interests.")
-    if not viewer.is_verified or viewer.is_hidden or not viewer.visibility_expires_at or viewer.visibility_expires_at < timezone.now():
+    if not has_current_member_visibility(viewer):
         raise PermissionDenied("Your profile must be verified and visible to express interest.")
     if viewer.pk == user_id:
         raise serializers.ValidationError("You cannot express interest in your own profile.")
@@ -1606,6 +1665,7 @@ def _interest_target(request, user_id):
         is_superuser=False,
         is_staff=False,
         is_admin_user=False,
+        renewal_pending=False,
         visibility_expires_at__gte=timezone.now(),
     ).first()
     if not target:
@@ -1614,7 +1674,7 @@ def _interest_target(request, user_id):
 
 
 class InterestRequestView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     def get(self, request, user_id):
         target = _interest_target(request, user_id)
@@ -1670,7 +1730,7 @@ class InterestRequestView(APIView):
 
 class MyInterestListView(generics.ListAPIView):
     serializer_class = InterestRequestSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     def get_queryset(self):
         direction = self.kwargs["direction"]
@@ -1678,12 +1738,26 @@ class MyInterestListView(generics.ListAPIView):
             return Interest.objects.filter(
                 recipient=self.request.user,
                 sender__is_active=True,
+                sender__is_verified=True,
+                sender__is_hidden=False,
+                sender__is_staff=False,
+                sender__is_admin_user=False,
+                sender__is_superuser=False,
+                sender__renewal_pending=False,
+                sender__visibility_expires_at__gte=timezone.now(),
                 status=Interest.STATUS_PENDING,
             ).select_related("sender", "recipient")
         if direction == "sent":
             return Interest.objects.filter(
                 sender=self.request.user,
                 recipient__is_active=True,
+                recipient__is_verified=True,
+                recipient__is_hidden=False,
+                recipient__is_staff=False,
+                recipient__is_admin_user=False,
+                recipient__is_superuser=False,
+                recipient__renewal_pending=False,
+                recipient__visibility_expires_at__gte=timezone.now(),
                 status__in=[
                     Interest.STATUS_PENDING,
                     Interest.STATUS_ACCEPTED,
@@ -1695,15 +1769,34 @@ class MyInterestListView(generics.ListAPIView):
 
 
 class MyMutualMatchesView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     def get(self, request):
         interests = Interest.objects.filter(
             status=Interest.STATUS_ACCEPTED,
-            sender__is_active=True,
-            recipient__is_active=True,
         ).filter(
-            Q(sender=request.user) | Q(recipient=request.user)
+            Q(
+                sender=request.user,
+                recipient__is_active=True,
+                recipient__is_verified=True,
+                recipient__is_hidden=False,
+                recipient__is_staff=False,
+                recipient__is_admin_user=False,
+                recipient__is_superuser=False,
+                recipient__renewal_pending=False,
+                recipient__visibility_expires_at__gte=timezone.now(),
+            )
+            | Q(
+                recipient=request.user,
+                sender__is_active=True,
+                sender__is_verified=True,
+                sender__is_hidden=False,
+                sender__is_staff=False,
+                sender__is_admin_user=False,
+                sender__is_superuser=False,
+                sender__renewal_pending=False,
+                sender__visibility_expires_at__gte=timezone.now(),
+            )
         ).select_related("sender", "recipient")
         matches_by_id = {}
         for interest in interests:
@@ -1718,7 +1811,7 @@ class MyMutualMatchesView(APIView):
 
 
 class InterestResponseView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     @transaction.atomic
     def post(self, request, interest_id):
@@ -1734,6 +1827,15 @@ class InterestResponseView(APIView):
             raise Http404("Interest request not found.")
         if initial_interest.recipient_id != request.user.pk:
             raise PermissionDenied("Only the recipient can respond to this request.")
+        interest_sender = initial_interest.sender
+        if (
+            not has_current_member_visibility(interest_sender)
+            or interest_sender.is_hidden
+            or interest_sender.is_staff
+            or interest_sender.is_admin_user
+            or interest_sender.is_superuser
+        ):
+            raise Http404("Profile is not currently visible.")
 
         sender_id = initial_interest.sender_id
         recipient_id = initial_interest.recipient_id
@@ -1798,7 +1900,7 @@ class InterestResponseView(APIView):
 
 
 class InterestWithdrawView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
 
     @transaction.atomic
     def delete(self, request, interest_id):
@@ -3282,6 +3384,7 @@ class AdminAnalyticsView(APIView):
         verified_profiles = profiles.filter(is_verified=True)
         visible_profiles = verified_profiles.filter(
             is_hidden=False,
+            renewal_pending=False,
             visibility_expires_at__gte=now,
         )
 
@@ -3556,6 +3659,8 @@ class CommunityListView(APIView):
             is_hidden=False,
             is_superuser=False,
             is_admin_user=False,
+            is_staff=False,
+            renewal_pending=False,
             visibility_expires_at__gte=timezone.now(),
         ).exclude(
             cast__isnull=True
@@ -3575,6 +3680,8 @@ class CommunityListView(APIView):
                 is_hidden=False,
                 is_superuser=False,
                 is_admin_user=False,
+                is_staff=False,
+                renewal_pending=False,
                 visibility_expires_at__gte=timezone.now(),
             ).count()
             community_data.append({
@@ -3598,6 +3705,8 @@ class StatsView(APIView):
             is_hidden=False,
             is_superuser=False,
             is_admin_user=False,
+            is_staff=False,
+            renewal_pending=False,
             visibility_expires_at__gte=timezone.now(),
         )
         total_profiles = visible_profiles.count()
@@ -3631,7 +3740,7 @@ class SearchFiltersView(APIView):
     Get dynamic filter options for the Search page
     Returns distinct values from verified profiles for education, city, community, etc.
     """
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HasCurrentMemberVisibility]
     
     def get(self, request):
         # Base queryset: verified, non-hidden, non-superuser, non-admin users
@@ -3640,7 +3749,10 @@ class SearchFiltersView(APIView):
             is_verified=True,
             is_hidden=False,
             is_superuser=False,
-            is_admin_user=False
+            is_admin_user=False,
+            is_staff=False,
+            renewal_pending=False,
+            visibility_expires_at__gte=timezone.now(),
         )
         
         # Get distinct values for each filter
