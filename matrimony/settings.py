@@ -47,6 +47,29 @@ def resolve_media_environment(media_environment, app_environment):
     return media_environment
 
 
+def env_bool(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ImproperlyConfigured(f"{name} must be a boolean value.")
+
+
+def env_int(name, default, minimum=0):
+    value = os.getenv(name)
+    try:
+        parsed = default if value is None else int(value)
+    except ValueError as exc:
+        raise ImproperlyConfigured(f"{name} must be an integer.") from exc
+    if parsed < minimum:
+        raise ImproperlyConfigured(f"{name} must be at least {minimum}.")
+    return parsed
+
+
 MEDIA_ENV = resolve_media_environment(os.getenv("MEDIA_ENV"), APP_ENV)
 IS_LOCAL_ENV = APP_ENV == "dev"
 MEDIA_STORAGE = "local" if MEDIA_ENV == "local" else "cloudinary"
@@ -61,13 +84,12 @@ CLOUDINARY_ID_PROOF_FOLDER = f"{CLOUDINARY_FOLDER}/id_proofs"
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = "django-insecure-1oo5mt&!sncq!4ojyqt=_t-7l$(8su7u(*+2#ze5)6hum=m-h^"
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    raise ImproperlyConfigured("Set SECRET_KEY in the environment.")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv("DJANGO_DEBUG", "true" if IS_LOCAL_ENV else "false").strip().lower() in {
-    "1", "true", "yes", "on"
-}
+DEBUG = env_bool("DJANGO_DEBUG", IS_LOCAL_ENV)
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -77,6 +99,21 @@ ALLOWED_HOSTS = [
     ).split(",")
     if host.strip()
 ]
+if not ALLOWED_HOSTS and not IS_LOCAL_ENV:
+    raise ImproperlyConfigured("Set ALLOWED_HOSTS outside development.")
+
+SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", not IS_LOCAL_ENV)
+SECURE_HSTS_SECONDS = env_int("SECURE_HSTS_SECONDS", 0)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool(
+    "SECURE_HSTS_INCLUDE_SUBDOMAINS", False
+)
+SECURE_HSTS_PRELOAD = env_bool("SECURE_HSTS_PRELOAD", False)
+SESSION_COOKIE_SECURE = env_bool("SESSION_COOKIE_SECURE", not IS_LOCAL_ENV)
+CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE", not IS_LOCAL_ENV)
+if env_bool("SECURE_PROXY_SSL_HEADER_ENABLED", not IS_LOCAL_ENV):
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+else:
+    SECURE_PROXY_SSL_HEADER = None
 
 
 # Application definition
@@ -177,10 +214,21 @@ MIDDLEWARE = [
     "profiles.middleware.AuditLogMiddleware",
 ]
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",  # Standard Vite port
-    "http://localhost:5174",  # Standard Vite port
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5174",
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        (
+            "http://localhost:5173,http://localhost:5174,"
+            "http://127.0.0.1:5173,http://127.0.0.1:5174"
+            if IS_LOCAL_ENV else ""
+        ),
+    ).split(",")
+    if origin.strip()
+]
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
+    if origin.strip()
 ]
 
 ROOT_URLCONF = "matrimony.urls"
