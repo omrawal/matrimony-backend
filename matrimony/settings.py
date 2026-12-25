@@ -47,6 +47,9 @@ def resolve_media_environment(media_environment, app_environment):
     return media_environment
 
 
+
+
+
 def env_bool(name, default):
     value = os.getenv(name)
     if value is None:
@@ -202,6 +205,7 @@ REST_FRAMEWORK = {
 }
 
 MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -209,7 +213,6 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    "corsheaders.middleware.CorsMiddleware",
     "profiles.throttling.ApiRequestRateLimitMiddleware",
     "profiles.middleware.AuditLogMiddleware",
 ]
