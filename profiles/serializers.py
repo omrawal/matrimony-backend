@@ -78,6 +78,13 @@ class UserSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"date_of_birth": "Date of birth is required."}
             )
+        # If creating a new user, terms_accepted_at must be provided (set by frontend checkbox)
+        if self.instance is None:
+            terms_at = attrs.get("terms_accepted_at")
+            if not terms_at:
+                raise serializers.ValidationError(
+                    {"terms_accepted_at": "Terms acceptance timestamp is required during registration."}
+                )
         return attrs
     gender = serializers.ChoiceField(choices=CustomUser.GENDER_CHOICES, required=True)
     age = serializers.ReadOnlyField()

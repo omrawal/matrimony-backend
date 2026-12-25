@@ -98,6 +98,12 @@ class CustomUser(AbstractUser):
     body_type = models.CharField(max_length=50, null=True, blank=True)
     marital_status = models.CharField(max_length=50, null=True, blank=True, default='never_married')
 
+    # --- Consent ---
+    terms_accepted_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="Timestamp when the user accepted the Terms of Service and Privacy Policy."
+    )
+
     # --- Admin User Fields ---
     is_admin_user = models.BooleanField(default=False)  # Distinguishes admin from candidate
     must_change_password = models.BooleanField(
