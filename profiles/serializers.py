@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from django.urls import reverse
+from django.utils import timezone
 from .models import CustomUser, IDProof, Interest, ProfileViewLog, UserPhoto, Report, SystemSetting, Event, SuccessStory
 from .permissions import user_has_admin_permission
 from datetime import datetime
@@ -78,13 +79,6 @@ class UserSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"date_of_birth": "Date of birth is required."}
             )
-        # If creating a new user, terms_accepted_at must be provided (set by frontend checkbox)
-        if self.instance is None:
-            terms_at = attrs.get("terms_accepted_at")
-            if not terms_at:
-                raise serializers.ValidationError(
-                    {"terms_accepted_at": "Terms acceptance timestamp is required during registration."}
-                )
         return attrs
     gender = serializers.ChoiceField(choices=CustomUser.GENDER_CHOICES, required=True)
     age = serializers.ReadOnlyField()
@@ -167,6 +161,7 @@ class UserSerializer(serializers.ModelSerializer):
             "address",
             "visibility_expires_at",
             "renewal_pending",
+            "terms_accepted_at",
         ]
         extra_kwargs = {
             "password": {"write_only": True, "required": False},
@@ -202,6 +197,7 @@ class UserSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         password = validated_data.pop("password", None)
+        validated_data["terms_accepted_at"] = timezone.now()
         user = CustomUser(**validated_data)
         if password:
             user.set_password(password)
