@@ -24,7 +24,7 @@ from django.db import transaction
 from django.http import Http404, HttpResponse, StreamingHttpResponse
 
 from .models import (
-    ContactViewLog, CustomUser, IDProof, Interest, ProfileViewLog, Shortlist, UserPhoto,
+    ContactViewLog, CustomUser, Event, IDProof, Interest, ProfileViewLog, Shortlist, SuccessStory, UserPhoto,
     AdminGroup, AdminUser, AdminAuditLog
 )
 from .serializers import (
@@ -33,6 +33,8 @@ from .serializers import (
     UserSerializer,
     admin_id_proof_links,
     InterestRequestSerializer,
+    EventSerializer,
+    SuccessStorySerializer,
 )
 from .permissions import (
     IsAdminUser as IsAdminUserPerm,
@@ -3780,3 +3782,40 @@ class SearchFiltersView(APIView):
             'drinks': list(drinks),
             'astrologies': list(astrologies),
         })
+
+class EventListCreateAPIView(generics.ListCreateAPIView):
+    queryset = Event.objects.filter(is_active=True).order_by('-event_date', '-created_at')
+    serializer_class = EventSerializer
+
+    def get_permissions(self):
+        if self.request.method == 'POST':
+            return [IsAdminUserPerm()]
+        return [permissions.AllowAny()]
+
+class EventRetrieveUpdateDestroyAPIView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = Event.objects.filter(is_active=True).order_by('-event_date', '-created_at')
+    serializer_class = EventSerializer
+    permission_classes = [IsAdminUserPerm]
+
+    def perform_destroy(self, instance):
+        instance.is_active = False
+        instance.save(update_fields=['is_active'])
+
+class SuccessStoryListCreateAPIView(generics.ListCreateAPIView):
+    queryset = SuccessStory.objects.filter(is_active=True).order_by('-date', '-created_at')
+    serializer_class = SuccessStorySerializer
+
+    def get_permissions(self):
+        if self.request.method == 'POST':
+            return [IsAdminUserPerm()]
+        return [permissions.AllowAny()]
+
+class SuccessStoryRetrieveUpdateDestroyAPIView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = SuccessStory.objects.filter(is_active=True).order_by('-date', '-created_at')
+    serializer_class = SuccessStorySerializer
+    permission_classes = [IsAdminUserPerm]
+
+    def perform_destroy(self, instance):
+        instance.is_active = False
+        instance.save(update_fields=['is_active'])
+

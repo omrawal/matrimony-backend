@@ -28,6 +28,10 @@ from .views import (
     MyMutualMatchesView,
     InterestResponseView,
     InterestWithdrawView,
+    EventListCreateAPIView,
+    EventRetrieveUpdateDestroyAPIView,
+    SuccessStoryListCreateAPIView,
+    SuccessStoryRetrieveUpdateDestroyAPIView,
     UserList,
     UserDetail,
     UserLoginView,
@@ -63,7 +67,6 @@ from .views import (
     # Homepage data views
     CommunityListView,
     StatsView,
-    SuccessStoryListView,
     # Search filters
     SearchFiltersView,
 )
@@ -144,7 +147,10 @@ urlpatterns = [
     # Homepage data endpoints
     path("communities/", CommunityListView.as_view()),
     path("stats/", StatsView.as_view()),
-    path("success-stories/", SuccessStoryListView.as_view()),
+    path("events/", EventListCreateAPIView.as_view()),
+    path("events/<int:pk>/", EventRetrieveUpdateDestroyAPIView.as_view()),
+    path("success-stories/", SuccessStoryListCreateAPIView.as_view()),
+    path("success-stories/<int:pk>/", SuccessStoryRetrieveUpdateDestroyAPIView.as_view()),
     # Search filters
     path("search/filters/", SearchFiltersView.as_view()),
 ]

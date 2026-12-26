@@ -525,3 +525,80 @@ class AdminAuditLog(models.Model):
 
     def __str__(self):
         return f"{self.admin_user} - {self.action} - {self.resource_type}:{self.resource_id}"
+
+
+class Event(models.Model):
+    """Gallery events with photos - admin managed, public display"""
+    event_date = models.DateField(help_text="Date of the event")
+    event_title = models.CharField(max_length=200, help_text="Title of the event")
+    description = models.TextField(blank=True, help_text="Optional description of the event")
+
+    # Cloudinary URLs - up to 5 photos per event
+    photo_urls = models.JSONField(
+        default=list, blank=True, help_text="List of up to 5 Cloudinary photo URLs"
+    )
+
+    # Admin-selected thumbnail URL (falls back to first photo when empty)
+    thumbnail_url = models.URLField(
+        max_length=500, blank=True, help_text="Selected thumbnail photo URL"
+    )
+
+    # Soft delete
+    is_active = models.BooleanField(default=True, help_text="False for soft delete")
+
+    # Timestamps
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-event_date', '-created_at']
+        verbose_name = "Event"
+        verbose_name_plural = "Events"
+
+    def __str__(self):
+        return f"{self.event_title} - {self.event_date}"
+
+    def get_thumbnail_url(self):
+        """Get the thumbnail URL or first photo URL if no thumbnail selected"""
+        if self.thumbnail_url:
+            return self.thumbnail_url
+        if self.photo_urls:
+            return self.photo_urls[0]
+        return None
+
+
+class SuccessStory(models.Model):
+    """Success stories of marriages - admin managed, public display"""
+    date = models.DateField(help_text="Date of marriage/engagement")
+    male_name = models.CharField(max_length=150, help_text="Male candidate name")
+    male_title = models.CharField(max_length=200, help_text="Male candidate's profession/title")
+    female_name = models.CharField(max_length=150, help_text="Female candidate name")
+    female_title = models.CharField(max_length=200, help_text="Female candidate's profession/title")
+
+    # Couple photo URL
+    photo_url = models.URLField(
+        max_length=500, blank=True, help_text="Couple photo URL"
+    )
+
+    # Photo type
+    PHOTO_TYPE_CHOICES = [
+        ('engagement', 'Engagement'),
+        ('wedding', 'Wedding'),
+    ]
+    photo_type = models.CharField(max_length=20, choices=PHOTO_TYPE_CHOICES,
+                                help_text="Type of ceremony shown in photo")
+
+    # Soft delete
+    is_active = models.BooleanField(default=True, help_text="False for soft delete")
+
+    # Timestamps
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-date', '-created_at']
+        verbose_name = "Success Story"
+        verbose_name_plural = "Success Stories"
+
+    def __str__(self):
+        return f"{self.male_name} & {self.female_name} - {self.date}"
