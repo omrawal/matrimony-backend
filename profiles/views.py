@@ -24,7 +24,7 @@ from django.db import transaction
 from django.http import Http404, HttpResponse, StreamingHttpResponse
 
 from .models import (
-    ContactViewLog, CustomUser, IDProof, Interest, ProfileViewLog, Shortlist, UserPhoto,
+    ContactViewLog, CustomUser, Event, IDProof, Interest, ProfileViewLog, Shortlist, SuccessStory, UserPhoto,
     AdminGroup, AdminUser, AdminAuditLog
 )
 from .serializers import (
@@ -33,6 +33,8 @@ from .serializers import (
     UserSerializer,
     admin_id_proof_links,
     InterestRequestSerializer,
+    EventSerializer,
+    SuccessStorySerializer,
 )
 from .permissions import (
     IsAdminUser as IsAdminUserPerm,
@@ -1326,6 +1328,7 @@ class AdminManageUserPhotosView(APIView):
                     image_url=url,
                     is_profile_pic=is_main,
                     public_id=photo_key,
+                    moderation_status="approved",
                 )
                 _audit_profile_event(
                     request,
@@ -2045,13 +2048,21 @@ class AdminCreateUserView(APIView):
             )
 
         # Build the user with all available fields
+        dob_raw = data.get("date_of_birth") or None
+        dob = None
+        if dob_raw:
+            try:
+                dob = datetime.strptime(dob_raw, "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                dob = None
+
         user = CustomUser(
             first_name=data.get("first_name"),
             last_name=data.get("last_name"),
             email=email or None,
             phone_number=phone,
             gender=data.get("gender"),
-            date_of_birth=data.get("date_of_birth") or None,
+            date_of_birth=dob,
             time_of_birth=data.get("time_of_birth") or None,
             place_of_birth=data.get("place_of_birth") or None,
             cast=data.get("cast") or None,
@@ -3780,3 +3791,40 @@ class SearchFiltersView(APIView):
             'drinks': list(drinks),
             'astrologies': list(astrologies),
         })
+
+class EventListCreateAPIView(generics.ListCreateAPIView):
+    queryset = Event.objects.filter(is_active=True).order_by('-event_date', '-created_at')
+    serializer_class = EventSerializer
+
+    def get_permissions(self):
+        if self.request.method == 'POST':
+            return [IsAdminUserPerm()]
+        return [permissions.AllowAny()]
+
+class EventRetrieveUpdateDestroyAPIView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = Event.objects.filter(is_active=True).order_by('-event_date', '-created_at')
+    serializer_class = EventSerializer
+    permission_classes = [IsAdminUserPerm]
+
+    def perform_destroy(self, instance):
+        instance.is_active = False
+        instance.save(update_fields=['is_active'])
+
+class SuccessStoryListCreateAPIView(generics.ListCreateAPIView):
+    queryset = SuccessStory.objects.filter(is_active=True).order_by('-date', '-created_at')
+    serializer_class = SuccessStorySerializer
+
+    def get_permissions(self):
+        if self.request.method == 'POST':
+            return [IsAdminUserPerm()]
+        return [permissions.AllowAny()]
+
+class SuccessStoryRetrieveUpdateDestroyAPIView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = SuccessStory.objects.filter(is_active=True).order_by('-date', '-created_at')
+    serializer_class = SuccessStorySerializer
+    permission_classes = [IsAdminUserPerm]
+
+    def perform_destroy(self, instance):
+        instance.is_active = False
+        instance.save(update_fields=['is_active'])
+

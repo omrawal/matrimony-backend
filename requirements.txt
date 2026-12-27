@@ -7,6 +7,7 @@ django-cloudinary-storage==0.3.0
 django-cors-headers==4.9.0
 django-rest-framework==0.1.0
 djangorestframework==3.17.1
+gunicorn==23.0.0
 idna==3.16
 psycopg2-binary==2.9.12
 python-dotenv==1.2.2

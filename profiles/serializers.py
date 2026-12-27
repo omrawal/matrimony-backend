@@ -1,7 +1,8 @@
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from django.urls import reverse
-from .models import CustomUser, IDProof, Interest, ProfileViewLog, UserPhoto, Report, SystemSetting
+from django.utils import timezone
+from .models import CustomUser, IDProof, Interest, ProfileViewLog, UserPhoto, Report, SystemSetting, Event, SuccessStory
 from .permissions import user_has_admin_permission
 from datetime import datetime
 
@@ -160,6 +161,7 @@ class UserSerializer(serializers.ModelSerializer):
             "address",
             "visibility_expires_at",
             "renewal_pending",
+            "terms_accepted_at",
         ]
         extra_kwargs = {
             "password": {"write_only": True, "required": False},
@@ -195,6 +197,7 @@ class UserSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         password = validated_data.pop("password", None)
+        validated_data["terms_accepted_at"] = timezone.now()
         user = CustomUser(**validated_data)
         if password:
             user.set_password(password)
@@ -342,6 +345,59 @@ class UserContactDetailsSerializer(serializers.ModelSerializer):
             "father_contact",
         ]
 
+
+
+
+class EventSerializer(serializers.ModelSerializer):
+    photos_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Event
+        fields = [
+            "id",
+            "event_date",
+            "event_title",
+            "description",
+            "photo_urls",
+            "thumbnail_url",
+            "photos_count",
+            "is_active",
+            "created_at",
+        ]
+        read_only_fields = ["id", "created_at"]
+
+    def get_photos_count(self, obj):
+        return len(obj.photo_urls or [])
+
+    def validate_photo_urls(self, value):
+        if value and len(value) > 5:
+            raise serializers.ValidationError("An event can have at most 5 photos.")
+        return value
+
+
+class SuccessStorySerializer(serializers.ModelSerializer):
+    photo_type_display = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SuccessStory
+        fields = [
+            "id",
+            "date",
+            "male_name",
+            "male_title",
+            "female_name",
+            "female_title",
+            "photo_url",
+            "photo_type",
+            "photo_type_display",
+            "is_active",
+            "created_at",
+        ]
+        read_only_fields = ["id", "created_at"]
+
+    def get_photo_type_display(self, obj):
+        choices = dict(obj.PHOTO_TYPE_CHOICES)
+        return choices.get(obj.photo_type, obj.photo_type)
 
 class InterestRequestSerializer(serializers.ModelSerializer):
     sender_details = UserSerializer(source="sender", read_only=True)

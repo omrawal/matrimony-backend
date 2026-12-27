@@ -435,3 +435,5 @@ generate_codebase_doc.py
 .continue/agents/new-config.yaml
 .gitignore
 datadump.json
+media/profiles/
+private_id_proofs/
