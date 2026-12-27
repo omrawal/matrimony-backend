@@ -1328,6 +1328,7 @@ class AdminManageUserPhotosView(APIView):
                     image_url=url,
                     is_profile_pic=is_main,
                     public_id=photo_key,
+                    moderation_status="approved",
                 )
                 _audit_profile_event(
                     request,
