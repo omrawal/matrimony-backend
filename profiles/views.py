@@ -2047,13 +2047,21 @@ class AdminCreateUserView(APIView):
             )
 
         # Build the user with all available fields
+        dob_raw = data.get("date_of_birth") or None
+        dob = None
+        if dob_raw:
+            try:
+                dob = datetime.strptime(dob_raw, "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                dob = None
+
         user = CustomUser(
             first_name=data.get("first_name"),
             last_name=data.get("last_name"),
             email=email or None,
             phone_number=phone,
             gender=data.get("gender"),
-            date_of_birth=data.get("date_of_birth") or None,
+            date_of_birth=dob,
             time_of_birth=data.get("time_of_birth") or None,
             place_of_birth=data.get("place_of_birth") or None,
             cast=data.get("cast") or None,
